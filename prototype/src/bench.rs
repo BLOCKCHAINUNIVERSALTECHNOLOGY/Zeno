@@ -1,5 +1,5 @@
-// bench.rs — `zeno bench` (V0.8): measure Zeno's own throughput
-// and latency, nothing else's.
+// bench.rs — `zeno bench` (V0.8, extended V0.12): measure Zeno's own
+// throughput and latency, nothing else's.
 //
 // What it measures, honestly: the ENGINE API directly (not the
 // wire protocol) — autocommit KV `put` / `get` and table
@@ -10,6 +10,20 @@
 // this sandbox (checked: `which psql mongod postgres` finds
 // nothing) — see `docs/V1-READINESS.md`, which says so plainly.
 //
+// V0.12 adds (full run; `--quick` runs only the original
+// row-count section): small vs large values, sequential vs
+// random reads, mixed read/write, 1/4/16 concurrent clients
+// (threads sharing one engine behind its lock — the prototype
+// has no lock-free concurrency, so this measures that design,
+// not true parallelism), full scans, the 4 KiB vs 64 KiB
+// block-size comparison (cold-cache random reads + full scan),
+// recovery time (drop + reopen), compaction time, and memory /
+// disk / write-amplification numbers. Latencies are reported
+// as median / p95 / p99 / mean — never an average alone.
+// Machine, build mode, Zeno version and the exact command are
+// printed next to the numbers; `docs/BENCHMARKS.md` records
+// them versioned, so a later version can be compared honestly.
+//
 // Method: a fresh temporary data directory (deleted afterwards),
 // so the benchmark never touches the user's real data. For each
 // row count N: warmup (100 puts + 100 gets, untimed), then THREE
@@ -18,7 +32,7 @@
 // the three runs, because a single sample varies 2x run to run
 // (review). Per-operation latencies are timed one by one
 // (`Instant` around each call) and reported as median / p95 /
-// mean, plus ops/s. The machine (CPU, core count,
+// p99 / mean, plus ops/s. The machine (CPU, core count,
 // build mode) is printed next to the numbers, because a number
 // without its machine is not a measurement.
 //
@@ -27,10 +41,21 @@
 // the put numbers are fsync-bound on most disks, not CPU-bound.
 // A debug build is much slower than release — the output says
 // which one ran, and a debug run's numbers are not representative.
+// The "RAM bigger than dataset" question: this sandbox has ~6 GiB
+// of RAM, and a true >RAM dataset is not built here (generation
+// time, and compaction still materialises the merged map — a
+// pre-existing limit, see `docs/BENCHMARKS.md`). The large
+// section instead builds the biggest dataset that fits the run
+// comfortably and measures open memory against SSTable size —
+// the property that matters (open loads index + Bloom + cache,
+// not entries) does not depend on the dataset being bigger
+// than RAM, and the numbers show it.
 
 use crate::engine::Engine;
+use crate::sstable::{sstable_path, SsTable, WriteOptions};
 use crate::table::TableStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default row counts, in order: 100 / 1000 / 10000.
@@ -79,11 +104,22 @@ pub fn parse_rows(value: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-/// Median / p95 / mean of per-operation latencies, in microseconds.
+/// Median / p95 / p99 / mean of per-operation latencies, in microseconds.
 struct Latency {
     median_us: f64,
     p95_us: f64,
+    p99_us: f64,
     mean_us: f64,
+}
+
+fn percentile(sorted_nanos: &[u64], pct: u64) -> f64 {
+    let n = sorted_nanos.len();
+    if n == 0 {
+        return 0.0;
+    }
+    // Nearest-rank: the element at ceil(pct/100 * n), 1-based.
+    let rank = ((pct as usize * n).div_ceil(100)).max(1).min(n);
+    sorted_nanos[rank - 1] as f64 / 1000.0
 }
 
 fn summarize(mut nanos: Vec<u64>) -> Latency {
@@ -96,13 +132,6 @@ fn summarize(mut nanos: Vec<u64>) -> Latency {
     } else {
         (nanos[n / 2 - 1] + nanos[n / 2]) as f64 / 2.0 / 1000.0
     };
-    let p95_us = if n == 0 {
-        0.0
-    } else {
-        // Nearest-rank p95: the element at ceil(0.95 * n), 1-based.
-        let rank = (95 * n).div_ceil(100).max(1).min(n);
-        nanos[rank - 1] as f64 / 1000.0
-    };
     let mean_us = if n == 0 {
         0.0
     } else {
@@ -110,9 +139,89 @@ fn summarize(mut nanos: Vec<u64>) -> Latency {
     };
     Latency {
         median_us,
-        p95_us,
+        p95_us: percentile(&nanos, 95),
+        p99_us: percentile(&nanos, 99),
         mean_us,
     }
+}
+
+/// This process's resident memory in MiB, from /proc/self/status
+/// (Linux). `None` off Linux or when the file cannot be read.
+fn rss_mib() -> Option<f64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<f64>()
+        .ok()
+        .map(|kib| kib / 1024.0)
+}
+
+/// Bytes read from / written to disk by this process, from
+/// /proc/self/io. These are the kernel's counts, not Zeno's own
+/// accounting — page-cache effects apply, so they are reported
+/// as observed, not as a precise per-operation cost.
+fn io_bytes() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let mut read = 0u64;
+    let mut written = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("read_bytes:") {
+            read = v.trim().parse().unwrap_or(0);
+        }
+        if let Some(v) = line.strip_prefix("write_bytes:") {
+            written = v.trim().parse().unwrap_or(0);
+        }
+    }
+    (read, written)
+}
+
+/// Total bytes under `dir`, recursively (data files only — the
+/// bench temp dir holds nothing else).
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    fn walk(p: &std::path::Path, total: &mut u64) {
+        if let Ok(entries) = std::fs::read_dir(p) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, total);
+                } else if let Ok(meta) = entry.metadata() {
+                    *total += meta.len();
+                }
+            }
+        }
+    }
+    let mut total = 0;
+    walk(dir, &mut total);
+    total
+}
+
+/// Deterministic shuffled order of 0..n (xorshift64, fixed
+/// seed) — the same "random" order every run, so random-read
+/// numbers are reproducible and comparable across versions.
+fn shuffled_indices(n: usize, seed: u64) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..n).collect();
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for i in (1..n).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        out.swap(i, j);
+    }
+    out
+}
+
+/// A deterministic value of about `bytes` bytes for row `i`.
+fn bench_value_sized(i: usize, bytes: usize) -> String {
+    let head = format!("v{i:06}-");
+    let fill = bytes.saturating_sub(head.len());
+    format!("{head}{}", "x".repeat(fill))
 }
 
 /// One line of CPU model from /proc/cpuinfo (Linux), if readable.
@@ -160,14 +269,17 @@ struct RunMetrics {
     put_ops: f64,
     put_median_us: f64,
     put_p95_us: f64,
+    put_p99_us: f64,
     put_mean_us: f64,
     get_ops: f64,
     get_median_us: f64,
     get_p95_us: f64,
+    get_p99_us: f64,
     get_mean_us: f64,
     insert_ops: f64,
     insert_median_us: f64,
     insert_p95_us: f64,
+    insert_p99_us: f64,
     insert_mean_us: f64,
     select_ms: f64,
     select_us_per_row: f64,
@@ -185,14 +297,17 @@ fn median_of_runs(runs: &[RunMetrics]) -> RunMetrics {
         put_ops: med(|m| m.put_ops),
         put_median_us: med(|m| m.put_median_us),
         put_p95_us: med(|m| m.put_p95_us),
+        put_p99_us: med(|m| m.put_p99_us),
         put_mean_us: med(|m| m.put_mean_us),
         get_ops: med(|m| m.get_ops),
         get_median_us: med(|m| m.get_median_us),
         get_p95_us: med(|m| m.get_p95_us),
+        get_p99_us: med(|m| m.get_p99_us),
         get_mean_us: med(|m| m.get_mean_us),
         insert_ops: med(|m| m.insert_ops),
         insert_median_us: med(|m| m.insert_median_us),
         insert_p95_us: med(|m| m.insert_p95_us),
+        insert_p99_us: med(|m| m.insert_p99_us),
         insert_mean_us: med(|m| m.insert_mean_us),
         select_ms: med(|m| m.select_ms),
         select_us_per_row: med(|m| m.select_us_per_row),
@@ -306,14 +421,17 @@ fn measure_once(
         put_ops: ops(put_total),
         put_median_us: put.median_us,
         put_p95_us: put.p95_us,
+        put_p99_us: put.p99_us,
         put_mean_us: put.mean_us,
         get_ops: ops(get_total),
         get_median_us: get.median_us,
         get_p95_us: get.p95_us,
+        get_p99_us: get.p99_us,
         get_mean_us: get.mean_us,
         insert_ops: ops(insert_total),
         insert_median_us: insert.median_us,
         insert_p95_us: insert.p95_us,
+        insert_p99_us: insert.p99_us,
         insert_mean_us: insert.mean_us,
         select_ms: select_total.as_secs_f64() * 1000.0,
         select_us_per_row: select_total.as_secs_f64() * 1_000_000.0 / n as f64,
@@ -322,7 +440,15 @@ fn measure_once(
 
 /// Run the benchmark and print the results. The data directory is
 /// a fresh temporary one, removed afterwards (best effort).
+/// The full run (all V0.12 sections); `--quick` runs only the
+/// row-count section.
 pub fn run(rows_list: &[usize]) -> Result<(), String> {
+    run_with_options(rows_list, false)
+}
+
+/// Like `run`, with `quick` selecting only the original
+/// row-count section (V0.12).
+pub fn run_with_options(rows_list: &[usize], quick: bool) -> Result<(), String> {
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "zeno-bench-{}-{}",
         std::process::id(),
@@ -373,16 +499,16 @@ pub fn run(rows_list: &[usize]) -> Result<(), String> {
         println!();
         println!("  rows = {n} (median of {RUNS_PER_COUNT} runs)");
         println!(
-            "    KV put       : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  mean {:>8.1} µs",
-            m.put_ops, m.put_median_us, m.put_p95_us, m.put_mean_us
+            "    KV put       : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs  mean {:>8.1} µs",
+            m.put_ops, m.put_median_us, m.put_p95_us, m.put_p99_us, m.put_mean_us
         );
         println!(
-            "    KV get       : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  mean {:>8.1} µs",
-            m.get_ops, m.get_median_us, m.get_p95_us, m.get_mean_us
+            "    KV get       : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs  mean {:>8.1} µs",
+            m.get_ops, m.get_median_us, m.get_p95_us, m.get_p99_us, m.get_mean_us
         );
         println!(
-            "    table insert : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  mean {:>8.1} µs",
-            m.insert_ops, m.insert_median_us, m.insert_p95_us, m.insert_mean_us
+            "    table insert : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs  mean {:>8.1} µs",
+            m.insert_ops, m.insert_median_us, m.insert_p95_us, m.insert_p99_us, m.insert_mean_us
         );
         println!(
             "    table select : {:>8} rows in {:>7.1} ms (full scan, {:.1} µs/row)",
@@ -390,8 +516,21 @@ pub fn run(rows_list: &[usize]) -> Result<(), String> {
         );
     }
 
-    drop(tables);
-    drop(engine);
+    if !quick {
+        extra_sections(&mut engine, &dir)?;
+        // Recovery + concurrency need to OWN the engine (the
+        // recovery drops it and reopens the same directory; the
+        // concurrency section moves it into an Arc) — so they
+        // run here, where `run_with_options` owns it, not
+        // inside `extra_sections`, which only borrows it.
+        drop(tables);
+        let engine = recovery_section(engine, &dir)?;
+        let engine = concurrency_section(engine)?;
+        drop(engine);
+    } else {
+        drop(tables);
+        drop(engine);
+    }
     drop(bench_dir);
     if dir.exists() {
         println!("\nwarning: could not remove bench dir {}", dir.display());
@@ -399,6 +538,420 @@ pub fn run(rows_list: &[usize]) -> Result<(), String> {
         println!("\nbench dir removed: {}", dir.display());
     }
     Ok(())
+}
+
+/// The V0.12 sections: value sizes, sequential vs random reads,
+/// mixed read/write, full scans, the block-size comparison,
+/// recovery + compaction timing, and concurrency. Each section
+/// prints its own method line, so a number is never separated
+/// from how it was measured.
+fn extra_sections(engine: &mut Engine, dir: &Path) -> Result<(), String> {
+    let rss_start = rss_mib();
+    println!("\n  --- V0.12 sections (same engine, same temp dir) ---");
+    if let Some(rss) = rss_start {
+        println!("  process RSS at section start: {rss:.1} MiB");
+    }
+
+    // --- Value sizes: 5000 small (~60 B) vs 5000 large (4 KiB)
+    // random puts + random gets (shuffled order, fixed seed).
+    for (label, value_bytes) in [("small ~60 B", 60usize), ("large 4 KiB", 4096usize)] {
+        let n = 5000usize;
+        let prefix = if value_bytes <= 60 {
+            "sz-small"
+        } else {
+            "sz-large"
+        };
+        let order = shuffled_indices(n, 0x5EED);
+        let mut lat = Vec::with_capacity(n);
+        let start = Instant::now();
+        for &i in &order {
+            let key = format!("{prefix}:k{i:05}");
+            let value = bench_value_sized(i, value_bytes);
+            let t = Instant::now();
+            engine
+                .put(&key, &value)
+                .map_err(|e| format!("value-size put failed: {e}"))?;
+            lat.push(t.elapsed().as_nanos() as u64);
+        }
+        let put_total = start.elapsed();
+        let put = summarize(lat);
+        let mut lat = Vec::with_capacity(n);
+        let mut mismatches = 0;
+        let start = Instant::now();
+        for &i in &order {
+            let key = format!("{prefix}:k{i:05}");
+            let t = Instant::now();
+            let got = engine.get(&key);
+            lat.push(t.elapsed().as_nanos() as u64);
+            if got.as_deref() != Some(bench_value_sized(i, value_bytes).as_str()) {
+                mismatches += 1;
+            }
+        }
+        let get_total = start.elapsed();
+        let get = summarize(lat);
+        if mismatches != 0 {
+            return Err(format!(
+                "value-size get: {mismatches} of {n} values did not match"
+            ));
+        }
+        let ops = |total: Duration| n as f64 / total.as_secs_f64();
+        println!("\n  value size {label} (n={n}, shuffled order)");
+        println!(
+            "    put random   : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs",
+            ops(put_total),
+            put.median_us,
+            put.p95_us,
+            put.p99_us
+        );
+        println!(
+            "    get random   : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs",
+            ops(get_total),
+            get.median_us,
+            get.p95_us,
+            get.p99_us
+        );
+    }
+
+    // --- Sequential vs random reads over the same 5000 small keys.
+    let n = 5000usize;
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for i in 0..n {
+        let key = format!("sz-small:k{i:05}");
+        let t = Instant::now();
+        let _ = engine.get(&key);
+        lat.push(t.elapsed().as_nanos() as u64);
+    }
+    let seq = summarize(lat);
+    let seq_total = start.elapsed();
+    let order = shuffled_indices(n, 0x5EED);
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for &i in &order {
+        let key = format!("sz-small:k{i:05}");
+        let t = Instant::now();
+        let _ = engine.get(&key);
+        lat.push(t.elapsed().as_nanos() as u64);
+    }
+    let rand = summarize(lat);
+    let rand_total = start.elapsed();
+    println!("\n  sequential vs random reads (n={n}, small values, memtable+SSTables)");
+    println!(
+        "    get sequential: {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs",
+        n as f64 / seq_total.as_secs_f64(),
+        seq.median_us,
+        seq.p95_us,
+        seq.p99_us
+    );
+    println!(
+        "    get random    : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs",
+        n as f64 / rand_total.as_secs_f64(),
+        rand.median_us,
+        rand.p95_us,
+        rand.p99_us
+    );
+
+    // --- Mixed read/write: 80% get / 20% put over 5000 ops.
+    let n = 5000usize;
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for i in 0..n {
+        let t = Instant::now();
+        if i % 5 == 4 {
+            let key = format!("mix:k{i:05}");
+            engine
+                .put(&key, &bench_value(i))
+                .map_err(|e| format!("mixed put failed: {e}"))?;
+        } else {
+            let key = format!("sz-small:k{:05}", (i * 7) % 5000);
+            let _ = engine.get(&key);
+        }
+        lat.push(t.elapsed().as_nanos() as u64);
+    }
+    let mixed_total = start.elapsed();
+    let mixed = summarize(lat);
+    println!("\n  mixed read/write 80% get / 20% put (n={n} ops)");
+    println!(
+        "    mixed         : {:>8.0} ops/s  median {:>8.1} µs  p95 {:>8.1} µs  p99 {:>8.1} µs",
+        n as f64 / mixed_total.as_secs_f64(),
+        mixed.median_us,
+        mixed.p95_us,
+        mixed.p99_us
+    );
+
+    // --- Full scan: one prefix scan over the 5000 small keys.
+    let start = Instant::now();
+    let rows = engine.scan_prefix("sz-small:");
+    let scan_total = start.elapsed();
+    println!("\n  full scan (prefix scan, {} rows)", rows.len());
+    println!(
+        "    scan          : {} rows in {:.1} ms ({:.1} µs/row)",
+        rows.len(),
+        scan_total.as_secs_f64() * 1000.0,
+        scan_total.as_secs_f64() * 1_000_000.0 / rows.len().max(1) as f64
+    );
+
+    // --- Block-size comparison: the same 20,000 entries
+    // (~200-byte values) as a 4 KiB-block table and a 64 KiB-block
+    // table; cold-cache random reads (fresh cache per table) and
+    // a full scan each. This is what chose the default block size.
+    block_size_comparison(dir)?;
+
+    if let Some(rss) = rss_mib() {
+        println!("\n  process RSS at section end: {rss:.1} MiB");
+    }
+    let stats = engine.stats();
+    println!(
+        "  SSTables in memory: {} bytes (index + Bloom + cached blocks) vs {} bytes on disk; block cache: {} hit(s) / {} miss(es) / {} eviction(s), {} bytes held",
+        stats.sstable_memory_bytes,
+        stats.sstable_disk_bytes,
+        stats.block_cache.hits,
+        stats.block_cache.misses,
+        stats.block_cache.evictions,
+        stats.block_cache.bytes
+    );
+    Ok(())
+}
+
+/// Build the same entries twice (4 KiB vs 64 KiB blocks) and
+/// time cold-cache random reads + a full scan of each. Returns
+/// nothing; the numbers are the point — see
+/// `docs/BENCHMARKS.md` for which size won and why.
+fn block_size_comparison(dir: &Path) -> Result<(), String> {
+    let n = 20_000usize;
+    let entries: Vec<(String, Option<String>)> = (0..n)
+        .map(|i| (format!("blk:k{i:05}"), Some(bench_value_sized(i, 200))))
+        .collect();
+    println!("\n  block size: 4 KiB vs 64 KiB (n={n} entries, ~200-byte values, cold cache)");
+    for block_size in [4096usize, 65536usize] {
+        let sub = dir.join(format!("blockcmp-{block_size}"));
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        let path = sstable_path(&sub, 1);
+        SsTable::write_with_options(
+            &path,
+            1,
+            &entries,
+            WriteOptions {
+                block_size,
+                cache: None,
+            },
+        )
+        .map_err(|e| format!("block-size write failed: {e}"))?;
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // Fresh open = cold cache (a new cache per open).
+        let table = SsTable::open(&path, 1).map_err(|e| format!("block-size open failed: {e}"))?;
+        let blocks = table.block_count();
+        let order = shuffled_indices(n, 0xB10C);
+        let reads = 2000usize;
+        let mut lat = Vec::with_capacity(reads);
+        let start = Instant::now();
+        for &i in order.iter().take(reads) {
+            let key = format!("blk:k{i:05}");
+            let t = Instant::now();
+            let got = table.get(&key).map_err(|e| e.to_string())?;
+            lat.push(t.elapsed().as_nanos() as u64);
+            if got != Some(Some(bench_value_sized(i, 200))) {
+                return Err(format!("block-size get mismatch for {key}"));
+            }
+        }
+        let get_total = start.elapsed();
+        let get = summarize(lat);
+        let start = Instant::now();
+        let all = table.iter_entries().map_err(|e| e.to_string())?;
+        let scan_total = start.elapsed();
+        if all.len() != n {
+            return Err(format!(
+                "block-size scan: expected {n} entries, got {}",
+                all.len()
+            ));
+        }
+        println!(
+            "    {block_size:>6}-byte blocks: {blocks} blocks, file {} bytes; random get (cold cache, {reads} reads): {:>8.0} ops/s median {:>6.1} µs p95 {:>6.1} µs p99 {:>6.1} µs; full scan: {:.1} ms",
+            file_len,
+            reads as f64 / get_total.as_secs_f64(),
+            get.median_us,
+            get.p95_us,
+            get.p99_us,
+            scan_total.as_secs_f64() * 1000.0
+        );
+    }
+    println!(
+        "    (default block size is {} bytes — see docs/BENCHMARKS.md for which size won)",
+        crate::sstable::DEFAULT_BLOCK_SIZE
+    );
+    Ok(())
+}
+
+/// Recovery + compaction + memory on one bigger dataset.
+/// Takes the engine by value (it must be dropped to release
+/// the data-dir lock), reopens the same directory timing the
+/// open, verifies a key, deletes 5,000 keys and times the
+/// compaction, and reports memory / disk / write amplification.
+/// Returns the reopened engine.
+fn recovery_section(engine: Engine, dir: &Path) -> Result<Engine, String> {
+    let n = 20_000usize;
+    let value_bytes = 1024usize;
+    let mut engine = engine;
+    let logical_bytes: u64 = (0..n)
+        .map(|i| format!("big:k{i:05}").len() as u64 + value_bytes as u64)
+        .sum();
+    let (io_r0, io_w0) = io_bytes();
+    let start = Instant::now();
+    for i in 0..n {
+        let key = format!("big:k{i:05}");
+        engine
+            .put(&key, &bench_value_sized(i, value_bytes))
+            .map_err(|e| format!("recovery write failed: {e}"))?;
+    }
+    let write_total = start.elapsed();
+    engine.flush().map_err(|e| e.to_string())?;
+    let dir_after_write = dir_bytes(dir);
+    let (io_r1, io_w1) = io_bytes();
+    println!(
+        "\n  large dataset: {n} keys x {value_bytes} bytes ({:.1} MiB logical) written in {:.1}s, flushed; dir now {} bytes; process disk I/O this phase: read {} bytes / wrote {} bytes (per /proc/self/io)",
+        logical_bytes as f64 / 1_048_576.0,
+        write_total.as_secs_f64(),
+        dir_after_write,
+        io_r1 - io_r0,
+        io_w1 - io_w0
+    );
+
+    // Recovery: drop the engine (its Drop saves meta.json) and
+    // reopen the same directory, timing the open.
+    let rss_before_reopen = rss_mib();
+    drop(engine);
+    let start = Instant::now();
+    let mut engine = Engine::open(dir).map_err(|e| format!("cannot reopen bench dir: {e}"))?;
+    let open_total = start.elapsed();
+    let rss_after_reopen = rss_mib();
+    let got = engine.get("big:k00000");
+    if got.as_deref() != Some(bench_value_sized(0, value_bytes).as_str()) {
+        return Err("recovery check: big:k00000 did not come back after reopen".to_string());
+    }
+    let stats = engine.stats();
+    println!(
+        "  recovery (reopen): open took {:.1} ms; RSS before reopen {:?} MiB, after {:?} MiB; SSTables {} ({} entries, {} bytes in memory vs {} bytes on disk); key big:k00000 verified after reopen",
+        open_total.as_secs_f64() * 1000.0,
+        rss_before_reopen,
+        rss_after_reopen,
+        stats.sstable_count,
+        stats.sstable_entries,
+        stats.sstable_memory_bytes,
+        stats.sstable_disk_bytes
+    );
+
+    // Compaction: delete a quarter of the keys, then compact.
+    let start = Instant::now();
+    for i in (0..n).step_by(4) {
+        engine
+            .delete(&format!("big:k{i:05}"))
+            .map_err(|e| format!("recovery delete failed: {e}"))?;
+    }
+    let delete_total = start.elapsed();
+    let start = Instant::now();
+    let remaining = engine.compact().map_err(|e| e.to_string())?;
+    let compact_total = start.elapsed();
+    let dir_after_compact = dir_bytes(dir);
+    let stats = engine.stats();
+    println!(
+        "  compaction: deleted {} keys in {:.1}s, compact took {:.1}s ({} SSTable(s) remain, {} entries); dir {} bytes after compact",
+        n / 4,
+        delete_total.as_secs_f64(),
+        compact_total.as_secs_f64(),
+        remaining,
+        stats.sstable_entries,
+        dir_after_compact,
+    );
+
+    // Write amplification, measured in ISOLATION: a fresh
+    // sub-directory holding only this phase's data. (The main
+    // bench dir holds every earlier section's data too, so a
+    // whole-dir ratio would blame this phase for all of it —
+    // an earlier draft did exactly that and reported 2.90x.)
+    // Method: write the same 20,000 x 1 KiB keys, flush,
+    // compact, then dir bytes / logical key+value bytes.
+    // The numerator holds the SSTable (values + envelopes +
+    // Bloom + sparse index + block checksums), the WAL
+    // (cleared by the flush, so ~0 after compact) and the
+    // manifest + meta.json.
+    let wa_dir = dir.join("write-amp");
+    std::fs::create_dir_all(&wa_dir).map_err(|e| e.to_string())?;
+    {
+        let mut wa = Engine::open(&wa_dir).map_err(|e| e.to_string())?;
+        for i in 0..n {
+            let key = format!("big:k{i:05}");
+            wa.put(&key, &bench_value_sized(i, value_bytes))
+                .map_err(|e| format!("write-amp write failed: {e}"))?;
+        }
+        wa.flush().map_err(|e| e.to_string())?;
+        wa.compact().map_err(|e| e.to_string())?;
+    }
+    let wa_dir_bytes = dir_bytes(&wa_dir);
+    println!(
+        "  write amplification (isolated): {n} keys x {value_bytes} bytes, dir {wa_dir_bytes} bytes / logical {logical_bytes} bytes = {:.2}x",
+        wa_dir_bytes as f64 / logical_bytes as f64
+    );
+    Ok(engine)
+}
+
+/// Concurrency: N threads sharing one engine behind a Mutex,
+/// each doing 2000 random gets over pre-written keys. Takes
+/// the engine by value and returns it unwrapped afterwards.
+fn concurrency_section(mut engine: Engine) -> Result<Engine, String> {
+    let n = 5000usize;
+    for i in 0..n {
+        let key = format!("conc:k{i:05}");
+        engine
+            .put(&key, &bench_value(i))
+            .map_err(|e| format!("concurrency setup put failed: {e}"))?;
+    }
+    engine.flush().map_err(|e| e.to_string())?;
+    println!("\n  concurrent clients (threads sharing one engine behind a Mutex — measures lock contention, not true parallelism; each client does 2000 random gets)");
+    for clients in [1usize, 4, 16] {
+        // Move the engine into the Arc for this client count,
+        // then take it back out after the join (all thread
+        // clones are dropped by then, so `try_unwrap` works).
+        let shared = Arc::new(Mutex::new(engine));
+        let start = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..clients {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let order = shuffled_indices(n, 0xC11E);
+                let mut mismatches = 0;
+                for &i in order.iter().take(2000) {
+                    let key = format!("conc:k{i:05}");
+                    let got = shared.lock().unwrap().get(&key);
+                    if got.as_deref() != Some(bench_value(i).as_str()) {
+                        mismatches += 1;
+                    }
+                }
+                mismatches
+            }));
+        }
+        let mut mismatches = 0;
+        for handle in handles {
+            mismatches += handle
+                .join()
+                .map_err(|_| "concurrency thread panicked".to_string())?;
+        }
+        let total = start.elapsed();
+        if mismatches != 0 {
+            return Err(format!("concurrency: {mismatches} gets mismatched"));
+        }
+        let ops = clients as f64 * 2000.0 / total.as_secs_f64();
+        println!(
+            "    {clients:>2} client(s): {:>8.0} ops/s total ({:>7.0} ops/s per client) in {:.1} ms",
+            ops,
+            ops / clients as f64,
+            total.as_secs_f64() * 1000.0
+        );
+        engine = Arc::try_unwrap(shared)
+            .unwrap_or_else(|_| panic!("concurrency: engine Arc still shared after join"))
+            .into_inner()
+            .unwrap();
+    }
+    Ok(engine)
 }
 
 /// Deterministic ~60-byte value for row `i` (so `get` can verify it).
@@ -412,12 +965,37 @@ mod tests {
 
     #[test]
     fn summarize_median_and_p95() {
-        // 1..=100 µs in nanos: median 50.5 µs, p95 = 95 µs.
+        // 1..=100 µs in nanos: median 50.5 µs, p95 = 95 µs, p99 = 99 µs.
         let nanos: Vec<u64> = (1..=100).map(|v| v * 1000).collect();
         let s = summarize(nanos);
         assert!((s.median_us - 50.5).abs() < 1e-9, "median {}", s.median_us);
         assert!((s.p95_us - 95.0).abs() < 1e-9, "p95 {}", s.p95_us);
+        assert!((s.p99_us - 99.0).abs() < 1e-9, "p99 {}", s.p99_us);
         assert!((s.mean_us - 50.5).abs() < 1e-9, "mean {}", s.mean_us);
+    }
+
+    #[test]
+    fn shuffled_indices_is_a_permutation() {
+        // Same seed, same order (reproducible); every index
+        // appears exactly once.
+        let a = shuffled_indices(500, 0x5EED);
+        let b = shuffled_indices(500, 0x5EED);
+        assert_eq!(a, b, "shuffled order must be deterministic");
+        let mut sorted = a.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..500).collect::<Vec<_>>());
+        assert_ne!(
+            a,
+            (0..500).collect::<Vec<_>>(),
+            "order must actually shuffle"
+        );
+    }
+
+    #[test]
+    fn run_quick_reports_numbers() {
+        // `--quick` (V0.12): the basic row-count section runs
+        // and succeeds on its own, without the extra sections.
+        assert!(run_with_options(&[100], true).is_ok());
     }
 
     #[test]

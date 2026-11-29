@@ -4177,9 +4177,14 @@ fn bench_command_reports_measured_numbers() {
     // V0.8: `zeno bench` runs and prints real measured numbers
     // (median/p95/ops/s) for the row counts asked for — and says
     // plainly that no PostgreSQL/MongoDB comparison ran.
+    // V0.12: `--quick` — the test only checks the basic
+    // row-count section; the full run's extra sections (value
+    // sizes, block-size comparison, recovery, concurrency)
+    // take tens of seconds and are covered by `bench.rs` unit
+    // tests and by running `zeno bench` by hand.
     let bin = env!("CARGO_BIN_EXE_zeno");
     let out = std::process::Command::new(bin)
-        .args(["bench", "--rows", "100"])
+        .args(["bench", "--rows", "100", "--quick"])
         .output()
         .expect("zeno bench must run");
     assert!(

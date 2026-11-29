@@ -1412,6 +1412,18 @@ rm -rf ./demo-data-v10
 #      the merged table is committed, the old files are still on
 #      disk — reopen and show committed rows present, the deleted
 #      row gone — then a clean compact leaves 1 SSTable.
+#  18. DISK-BACKED SSTABLES + BASELINE BENCHMARK (V0.12) —
+#      build one 20,000-key x 1 KiB V3 SSTable directly (the
+#      normal put path would take minutes on this disk — each
+#      autocommit put costs 2 WAL fsyncs), show `stats`:
+#      SSTable memory (index + Bloom + cache) vs disk, time a
+#      fresh-process read, kill -9 the server and restart it on
+#      the same dir (reads still correct), then print the quick
+#      bench baseline (full numbers: docs/BENCHMARKS.md).
+#      V3 (review fix): the header and the sparse index each
+#      carry a CRC32, verified at open — a flipped Bloom bit,
+#      index key or max_txn fails the open loudly instead of
+#      reading as "not found".
 say "17. CRASH-ORDER RECOVERY (V0.11)"
 echo "(keep1/keep2 stay, 'gone' is deleted. A compact crashed right"
 echo " after its manifest commit leaves old SSTable files on disk —"
@@ -1446,6 +1458,43 @@ $ZENO --data ./demo-data-v11 get keep2
 $ZENO --data ./demo-data-v11 get gone || echo "(gone is still gone)"
 rm -rf ./demo-data-v11
 echo "V0.11 crash-order demo done"
+
+say "18. DISK-BACKED SSTABLES + BASELINE BENCHMARK (V0.12)"
+echo "(one 20,000-key x 1 KiB V3 SSTable — built directly, because"
+echo " 20000 autocommit puts would take minutes on this disk's"
+echo " fsync. V3: header + sparse index each carry a CRC32,"
+echo " verified at open. Then: stats shows index+Bloom memory"
+echo " vs disk, a kill -9 server restart, and reads still correct.)"
+rm -rf ./demo-data-v12
+cargo build --release --examples >/dev/null 2>&1 || true
+time ./target/release/examples/gen_big_sstable ./demo-data-v12 20000 1024
+echo "-- stats: how much of the SSTable is in memory (index + Bloom + cache only):"
+$ZENO --data ./demo-data-v12 stats
+echo "-- timed reads (each run is a fresh process — open included):"
+time OUT12=$($ZENO --data ./demo-data-v12 get big:k000000); echo "first key: ${OUT12:0:40}... (value length ${#OUT12} chars)"
+time OUT12=$($ZENO --data ./demo-data-v12 get big:k010000); echo "middle key: ${OUT12:0:40}... (value length ${#OUT12} chars)"
+time OUT12=$($ZENO --data ./demo-data-v12 get big:k019999); echo "last key: ${OUT12:0:40}... (value length ${#OUT12} chars)"
+$ZENO --data ./demo-data-v12 get big:k999999 || echo "(big:k999999 is not there — correct)"
+echo "-- server restart: start, kill -9, start again on the same dir:"
+$ZENO --data ./demo-data-v12 serve --port 5440 --no-auto-vacuum > ./demo-v12-server.log 2>&1 &
+SERVER12=$!
+sleep 1
+python3 -c "import socket; s=socket.create_connection(('127.0.0.1',5440),timeout=5); print('server up on 5440'); s.close()"
+kill -9 $SERVER12 || true
+sleep 1
+$ZENO --data ./demo-data-v12 serve --port 5440 --no-auto-vacuum > ./demo-v12-server2.log 2>&1 &
+SERVER12=$!
+sleep 1
+python3 -c "import socket; s=socket.create_connection(('127.0.0.1',5440),timeout=5); print('server up again on 5440 after kill -9'); s.close()"
+kill $SERVER12 || true
+sleep 1
+echo "-- reads after the restart (same data, same dir):"
+OUT12=$($ZENO --data ./demo-data-v12 get big:k010000); echo "middle key: ${OUT12:0:40}... (value length ${#OUT12} chars)"
+OUT12=$($ZENO --data ./demo-data-v12 get big:k019999); echo "last key: ${OUT12:0:40}... (value length ${#OUT12} chars)"
+echo "-- baseline benchmark (quick run; full numbers in docs/BENCHMARKS.md):"
+$ZENO bench --rows 100 --quick
+rm -rf ./demo-data-v12 ./demo-v12-server.log ./demo-v12-server2.log
+echo "V0.12 disk-backed SSTable demo done"
 
 echo
 echo "PostgreSQL demo done. Try it yourself with psql (on a machine that has it):"

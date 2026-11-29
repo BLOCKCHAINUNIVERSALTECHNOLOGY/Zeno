@@ -30,11 +30,11 @@ use zeno::doc;
 use zeno::engine::Engine;
 use zeno::table::TableStore;
 
-const VERSION: &str = "0.11.0";
+const VERSION: &str = "0.12.0";
 
 fn usage() -> String {
     format!(
-        "Zeno {VERSION} — One Engine, All Data (V0.10 prototype)\n\
+        "Zeno {VERSION} — One Engine, All Data (V0.12 prototype)\n\
         \n\
         Usage: zeno [--data <dir>] <command> [args]   (default data dir: ./zeno-data)\n\
         \n\
@@ -68,6 +68,7 @@ fn usage() -> String {
         PostgreSQL wire protocol (V0.8, Simple + extended query, trust or SCRAM auth):\n\
         \x20 serve [--port <port>] [--tls] [--max-connections <n>]\n\
         \x20       [--vacuum-interval <seconds>] [--no-auto-vacuum]\n\
+        \x20       [--block-cache-mb <n>]\n\
         \x20                          listen on 127.0.0.1:<port> (default 5432) and\n\
         \x20                          answer psql / libpq clients (prepared statements\n\
         \x20                          work now; MVCC transactions too: BEGIN /\n\
@@ -78,7 +79,10 @@ fn usage() -> String {
         \x20                          auto-vacuum runs every --vacuum-interval\n\
         \x20                          seconds (default 60; --no-auto-vacuum turns\n\
         \x20                          it off) — it prunes only versions no live\n\
-        \x20                          snapshot needs. On SIGINT/SIGTERM the server\n\
+        \x20                          snapshot needs. --block-cache-mb sets the\n\
+        \x20                          SSTable block-cache limit in MiB (V0.12,\n\
+        \x20                          default 32; also ZENO_BLOCK_CACHE_MB).\n\
+        \x20                          On SIGINT/SIGTERM the server\n\
         \x20                          shuts down gracefully: it stops accepting new\n\
         \x20                          connections, lets live queries finish (up to 5s),\n\
         \x20                          stops the auto-vacuum, flushes the memtable and\n\
@@ -87,14 +91,20 @@ fn usage() -> String {
         \n\
         Benchmark (V0.8, Zeno's own engine only — no PostgreSQL/\n\
         \x20 MongoDB comparison: neither is installed here):\n\
-        \x20 bench [--rows 100,1000,10000]\n\
+        \x20 bench [--rows 100,1000,10000] [--quick] [--block-cache-mb N]\n\
         \x20                          measure KV put/get + table insert/select\n\
-        \x20                          throughput and latency (median/p95) at each\n\
+        \x20                          throughput and latency (median/p95/p99) at each\n\
         \x20                          row count: 3 measured runs per row count,\n\
         \x20                          median of the 3 reported (a single sample\n\
         \x20                          varies run to run), with warmup, on a fresh\n\
         \x20                          temp dir (removed afterwards — your data is\n\
-        \x20                          untouched).\n\
+        \x20                          untouched). The full run (no --quick) also\n\
+        \x20                          measures small vs large values, sequential\n\
+        \x20                          vs random reads, mixed read/write, 1/4/16\n\
+        \x20                          concurrent clients, full scans, the 4 KiB\n\
+        \x20                          vs 64 KiB block-size comparison, recovery\n\
+        \x20                          (reopen) time and compaction time, plus\n\
+        \x20                          memory, disk use and write amplification.\n\
         \x20                          Numbers are for this machine only; see README.\n\
         \x20                          LOCAL PROTOTYPE ONLY: with no users\n\
         \x20                          configured any local client may connect, no\n\
@@ -131,6 +141,7 @@ fn main() -> ExitCode {
     let mut tls = false;
     let mut max_connections: usize = zeno::pgwire::DEFAULT_MAX_CONNECTIONS;
     let mut vacuum_interval_secs: Option<u64> = Some(zeno::pgwire::DEFAULT_VACUUM_INTERVAL_SECS);
+    let mut block_cache_mb: Option<usize> = None;
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -179,6 +190,18 @@ fn main() -> ExitCode {
         } else if argv[i] == "--no-auto-vacuum" {
             vacuum_interval_secs = None;
             i += 1;
+        } else if argv[i] == "--block-cache-mb" && i + 1 < argv.len() {
+            match argv[i + 1].parse::<usize>() {
+                Ok(n) if (1..=1024).contains(&n) => block_cache_mb = Some(n),
+                _ => {
+                    eprintln!(
+                        "error: --block-cache-mb needs a number 1-1024, got '{}'",
+                        argv[i + 1]
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
         } else {
             args.push(argv[i].clone());
             i += 1;
@@ -206,6 +229,7 @@ fn main() -> ExitCode {
         tls,
         max_connections,
         vacuum_interval_secs,
+        block_cache_mb,
         &args,
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -229,6 +253,7 @@ fn run(
     tls: bool,
     max_connections: usize,
     vacuum_interval_secs: Option<u64>,
+    block_cache_mb: Option<usize>,
     args: &[String],
 ) -> Result<(), String> {
     let cmd = args[0].as_str();
@@ -241,6 +266,7 @@ fn run(
             tls,
             max_connections,
             vacuum_interval_secs,
+            block_cache_mb,
         };
         return zeno::pgwire::serve(data_dir, port, &opts)
             .map_err(|e| format!("cannot serve on port {port}: {e}"));
@@ -282,6 +308,14 @@ fn run(
         return Err(format!("unknown command '{cmd}'\n\n{}", usage()));
     }
 
+    // V0.12: `--block-cache-mb` applies to the one-shot engine
+    // too — `Engine::open` reads it from the environment, so
+    // set it here (the flag takes precedence over a value
+    // already in the environment).
+    if let Some(mb) = block_cache_mb {
+        std::env::set_var("ZENO_BLOCK_CACHE_MB", mb.to_string());
+    }
+
     let mut engine = Engine::open(data_dir).map_err(|e| format!("cannot open data dir: {e}"))?;
     let mut tables = TableStore::open(data_dir).map_err(|e| format!("cannot open tables: {e}"))?;
 
@@ -293,9 +327,12 @@ fn run(
         }
         "get" => {
             need(args, 2, "key")?;
-            match engine.get(&args[1]) {
-                Some(v) => println!("{} = {}", args[1], v),
-                None => println!("{}: (not found)", args[1]),
+            // V0.12: the checked read, so a corrupt SSTable
+            // block fails loudly instead of looking "not found".
+            match engine.get_checked(&args[1]) {
+                Ok(Some(v)) => println!("{} = {}", args[1], v),
+                Ok(None) => println!("{}: (not found)", args[1]),
+                Err(e) => return Err(format!("get failed: SSTable read error: {e}")),
             }
         }
         "del" => {
@@ -367,6 +404,21 @@ fn run(
             println!("  committed txns   : {}", s.committed_txns);
             println!("  vacuums          : {}", s.vacuums);
             println!("  wal discarded txns: {}", s.wal_discarded_txns);
+            println!(
+                "  SSTable memory   : {} bytes in memory (index + Bloom + cached blocks) vs {} bytes on disk",
+                s.sstable_memory_bytes, s.sstable_disk_bytes
+            );
+            println!(
+                "  block cache      : {} hit(s), {} miss(es), {} eviction(s), {} bytes / {} bytes limit",
+                s.block_cache.hits,
+                s.block_cache.misses,
+                s.block_cache.evictions,
+                s.block_cache.bytes,
+                s.block_cache.limit_bytes
+            );
+            if let Some(err) = &s.sstable_read_error {
+                println!("  SSTable read error: {err}");
+            }
             println!("  tables           : {}", tables.list_tables().join(", "));
         }
         "table" => {
@@ -425,9 +477,15 @@ fn run(
                 }
                 "get" => {
                     need(args, 4, "collection and id")?;
+                    // V0.12 fix (M2): the checked read, so a
+                    // corrupt SSTable block fails loudly (rc 1)
+                    // instead of printing "(not found)" (rc 0).
                     match doc::DocStore::get(&mut engine, &args[2], &args[3]) {
-                        Some(json) => println!("{json}"),
-                        None => println!("{}/{}: (not found)", args[2], args[3]),
+                        Ok(Some(json)) => println!("{json}"),
+                        Ok(None) => println!("{}/{}: (not found)", args[2], args[3]),
+                        Err(e) => {
+                            return Err(format!("doc get failed: SSTable read error: {e}"));
+                        }
                     }
                 }
                 "find" => {
@@ -435,7 +493,8 @@ fn run(
                     let Some((field, value)) = args[3].split_once('=') else {
                         return Err("doc find needs field=value".to_string());
                     };
-                    let hits = doc::DocStore::find(&mut engine, &args[2], field, value);
+                    let hits = doc::DocStore::find(&mut engine, &args[2], field, value)
+                        .map_err(|e| format!("doc find failed: SSTable read error: {e}"))?;
                     if hits.is_empty() {
                         println!("(no documents match {field}={value})");
                     } else {
@@ -452,23 +511,44 @@ fn run(
     Ok(())
 }
 
-/// `bench [--rows 100,1000,10000]`: measure Zeno's own engine
-/// (see `bench.rs`). Runs on a fresh temp dir, never on `--data`.
+/// `bench [--rows 100,1000,10000] [--quick] [--block-cache-mb N]`:
+/// measure Zeno's own engine (see `bench.rs`). Runs on a fresh
+/// temp dir, never on `--data`. `--quick` runs only the basic
+/// row-count section; the full run adds value sizes, sequential
+/// vs random reads, mixed read/write, concurrency, scans, the
+/// block-size comparison, and recovery/compaction timing.
 fn run_bench(args: &[String]) -> Result<(), String> {
     let mut rows = zeno::bench::DEFAULT_ROWS.to_vec();
+    let mut quick = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--rows" && i + 1 < args.len() {
             rows = zeno::bench::parse_rows(&args[i + 1])?;
             i += 2;
+        } else if args[i] == "--quick" {
+            quick = true;
+            i += 1;
+        } else if args[i] == "--block-cache-mb" && i + 1 < args.len() {
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if (1..=1024).contains(&n) => {
+                    std::env::set_var("ZENO_BLOCK_CACHE_MB", n.to_string());
+                }
+                _ => {
+                    return Err(format!(
+                        "--block-cache-mb needs a number 1-1024, got '{}'",
+                        args[i + 1]
+                    ));
+                }
+            }
+            i += 2;
         } else {
             return Err(format!(
-                "unknown bench argument '{}' — usage: zeno bench [--rows 100,1000,10000]",
+                "unknown bench argument '{}' — usage: zeno bench [--rows 100,1000,10000] [--quick] [--block-cache-mb N]",
                 args[i]
             ));
         }
     }
-    zeno::bench::run(&rows)
+    zeno::bench::run_with_options(&rows, quick)
 }
 
 fn run_cert(data_dir: &Path, args: &[String]) -> Result<(), String> {

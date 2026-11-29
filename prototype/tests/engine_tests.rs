@@ -213,12 +213,12 @@ fn doc_put_get_find() {
     .unwrap();
 
     assert_eq!(
-        DocStore::get(&mut e, "profiles", "u1"),
+        DocStore::get(&mut e, "profiles", "u1").unwrap(),
         Some(r#"{"name":"Sanjay","city":"Delhi"}"#.to_string())
     );
-    assert_eq!(DocStore::get(&mut e, "profiles", "nope"), None);
+    assert_eq!(DocStore::get(&mut e, "profiles", "nope").unwrap(), None);
 
-    let delhi = DocStore::find(&mut e, "profiles", "city", "Delhi");
+    let delhi = DocStore::find(&mut e, "profiles", "city", "Delhi").unwrap();
     assert_eq!(delhi.len(), 2);
     let ids: Vec<&str> = delhi.iter().map(|(id, _)| id.as_str()).collect();
     assert!(ids.contains(&"u1"));
@@ -384,7 +384,7 @@ fn cli_version_exits_zero_and_creates_no_data_dir() {
         );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
-            "zeno 0.11.0",
+            "zeno 0.12.0",
             "{flag} must print exactly the version"
         );
     }
@@ -1273,6 +1273,8 @@ fn txn_ids_survive_flush_and_restart() {
 
 /// Count the versions of `key` in every SSTable on disk (the
 /// envelopes as literally stored, not the merged read path).
+/// V0.12: SSTables are blocked binary files, so this reads them
+/// through the `SsTable` API instead of parsing text lines.
 fn sstable_chain_lengths(dir: &Path, key: &str) -> Vec<usize> {
     let mut lengths = Vec::new();
     let mut names: Vec<_> = std::fs::read_dir(dir)
@@ -1283,14 +1285,12 @@ fn sstable_chain_lengths(dir: &Path, key: &str) -> Vec<usize> {
         .collect();
     names.sort();
     for name in names {
-        let text = std::fs::read_to_string(dir.join(&name)).unwrap();
-        for line in text.lines().skip(2) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
-            if entry["k"].as_str() == Some(key) {
-                let value = entry["v"].as_str().map(str::to_string);
+        let Some(id) = zeno::sstable::parse_sstable_id(&name) else {
+            continue;
+        };
+        let table = SsTable::open(&dir.join(&name), id).unwrap();
+        for (k, value) in table.iter_entries().unwrap() {
+            if k == key {
                 lengths.push(decode_chain(value.as_deref()).len());
             }
         }
@@ -1764,7 +1764,7 @@ fn reserved_key_prefixes_are_rejected_for_raw_puts() {
     assert_eq!(tables.select(&mut e, "users", None).unwrap().len(), 1);
     DocStore::put(&mut e, "profiles", "u1", r#"{"name":"Sanjay"}"#).unwrap();
     assert_eq!(
-        DocStore::get(&mut e, "profiles", "u1").as_deref(),
+        DocStore::get(&mut e, "profiles", "u1").unwrap().as_deref(),
         Some(r#"{"name":"Sanjay"}"#)
     );
     drop(e);

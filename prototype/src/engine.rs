@@ -30,7 +30,8 @@
 use crate::lock::DirLock;
 use crate::memtable::MemTable;
 use crate::sstable::{
-    parse_sstable_id, read_manifest, sstable_path, sync_dir, write_manifest, SsTable,
+    parse_sstable_id, read_manifest, sstable_path, sync_dir, write_manifest, BlockCache,
+    BlockCacheStats, SsTable, WriteOptions, DEFAULT_BLOCK_CACHE_MB,
 };
 use crate::txn::{
     decode_chain_limited, dedupe_chain, encode_chain, is_version_visible, looks_like_envelope,
@@ -41,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Cumulative counters, persisted in `meta.json` so `stats` reports
 /// lifetime totals, not just this process's counts. Saved when the
@@ -159,6 +161,18 @@ pub struct Engine {
     /// own `Txn.writes` buffers until COMMIT — never in the
     /// memtable, never in the WAL.
     active_txns: HashMap<u64, Txn>,
+    /// The block cache shared by all of this engine's SSTables
+    /// (V0.12). One cache for the whole engine, so the limit is
+    /// a real limit on SSTable memory, not per-table.
+    block_cache: Arc<Mutex<BlockCache>>,
+    /// The last SSTable read error seen on a path that cannot
+    /// return one (V0.12: `get` / `scan_prefix` keep their old
+    /// signatures, so a corrupt block is reported loudly on
+    /// stderr AND recorded here, and `stats` shows it — the
+    /// data is never silently returned wrong). Fallible paths
+    /// (`txn_get`, `commit`, `flush`, `compact`, `vacuum`)
+    /// return the error directly instead of recording it here.
+    last_sstable_error: Option<String>,
     /// Held for the engine's whole lifetime; declared last so it is
     /// dropped last, after the meta.json write in `Drop`.
     #[allow(dead_code)]
@@ -204,6 +218,19 @@ pub struct Stats {
     /// because their commit record's write count did not match
     /// the writes buffered (M4).
     pub wal_discarded_txns: u64,
+    /// Block-cache statistics (V0.12): hits / misses /
+    /// evictions / bytes held / limit — the cache is what
+    /// keeps hot SSTable blocks in memory.
+    pub block_cache: BlockCacheStats,
+    /// Bytes all SSTables currently hold in memory (V0.12):
+    /// Bloom filters + sparse indexes + cached blocks. For a
+    /// V1 (legacy) table this is its entries, as before.
+    pub sstable_memory_bytes: usize,
+    /// Bytes all SSTables occupy on disk (V0.12).
+    pub sstable_disk_bytes: u64,
+    /// Last SSTable read error on a path that cannot return
+    /// one (V0.12; see `Engine::last_sstable_error`).
+    pub sstable_read_error: Option<String>,
 }
 
 /// The result of a `VACUUM`: how many old versions were pruned,
@@ -217,8 +244,25 @@ pub struct VacuumReport {
 
 impl Engine {
     /// Open (or create) a database in `dir`. Replays the WAL so data
-    /// written before a crash comes back.
+    /// written before a crash comes back. The block-cache limit
+    /// comes from `ZENO_BLOCK_CACHE_MB` (default
+    /// `DEFAULT_BLOCK_CACHE_MB`); see `open_with_block_cache`.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
+        Self::open_with_block_cache(dir, block_cache_mb_from_env())
+    }
+
+    /// Block-cache limit in MiB from `ZENO_BLOCK_CACHE_MB`
+    /// (V0.12). Missing, unparsable or zero means the default;
+    /// the value is clamped to 1..=1024 MiB.
+    pub fn open_with_block_cache(dir: &Path, block_cache_mb: usize) -> std::io::Result<Self> {
+        let block_cache = Arc::new(Mutex::new(BlockCache::new(
+            block_cache_mb.clamp(1, 1024) * 1024 * 1024,
+        )));
+        Self::open_with_cache(dir, block_cache)
+    }
+
+    /// Open with an explicit shared block cache.
+    fn open_with_cache(dir: &Path, block_cache: Arc<Mutex<BlockCache>>) -> std::io::Result<Self> {
         // Lock FIRST, before touching any other file: a second process
         // must fail here, before it can read or rewrite shared state.
         let lock = DirLock::acquire(dir)?;
@@ -324,7 +368,7 @@ impl Engine {
         for id in ids.iter().rev() {
             let is_orphan = live_ids.as_ref().is_some_and(|live| !live.contains(id));
             let path = sstable_path(dir, *id);
-            match SsTable::open(&path, *id) {
+            match SsTable::open_with_cache(&path, *id, Arc::clone(&block_cache)) {
                 Ok(table) => {
                     if is_orphan {
                         // A well-formed orphan: a compaction that
@@ -456,34 +500,69 @@ impl Engine {
         };
         let mut max_txn_seen: u64 = 0;
         for table in &sstables {
-            for (key, stored) in &table.entries {
-                let chain = decode_chain_limited(stored.as_deref(), old_envelope_limit);
-                // Loud warning when an envelope-shaped value was
-                // REJECTED as an envelope and is being read back as
-                // plain data (M1): an operator must see that the
-                // value in this SSTable is not what it looks like.
-                if let Some(text) = stored.as_deref() {
-                    if looks_like_envelope(text)
-                        && chain.len() == 1
-                        && chain[0].xmin == LEGACY_XID
-                        && chain[0].value.as_deref() == Some(text)
-                    {
-                        eprintln!(
-                            "warning: SSTable {} key '{key}': value looks like a version \
-                             envelope but its transaction ids are not plausible for this \
-                             database (old-envelope bound: {old_envelope_limit:?}); treating \
-                             it as plain V0.5 data instead",
-                            table.path.display()
-                        );
-                    }
-                }
-                for version in chain {
-                    max_txn_seen = max_txn_seen.max(version.xmin);
-                    if let Some(xmax) = version.xmax {
-                        max_txn_seen = max_txn_seen.max(xmax);
-                    }
-                }
+            // V0.12: a V2 table carries its highest transaction
+            // id in its header, so open needs NO scan of its
+            // entries at all — open loads only header + Bloom +
+            // sparse index, whatever the table's size. Only V1
+            // (legacy) tables, which have no such header, get
+            // the streaming scan (one block at a time — V1
+            // entries are already in memory from `open`, so
+            // this reads nothing extra from disk). The
+            // envelope-shape warning below only applies to
+            // that V1 scan: V2 values are always proper
+            // envelopes (or plain legacy values) written by
+            // V0.12+, so there is nothing to warn about.
+            if let Some(max_here) = table.max_txn() {
+                max_txn_seen = max_txn_seen.max(max_here);
+                continue;
             }
+            let limit = old_envelope_limit;
+            let mut max_here: u64 = 0;
+            let mut warnings: Vec<(String, String)> = Vec::new();
+            table
+                .for_each_entry(&mut |key, stored| {
+                    let chain = decode_chain_limited(stored, limit);
+                    // Loud warning when an envelope-shaped value
+                    // was REJECTED as an envelope and is being
+                    // read back as plain data (M1): an operator
+                    // must see that the value in this SSTable is
+                    // not what it looks like.
+                    if let Some(text) = stored {
+                        if looks_like_envelope(text)
+                            && chain.len() == 1
+                            && chain[0].xmin == LEGACY_XID
+                            && chain[0].value.as_deref() == Some(text)
+                        {
+                            warnings.push((key.to_string(), format!("{limit:?}")));
+                        }
+                    }
+                    for version in chain {
+                        max_here = max_here.max(version.xmin);
+                        if let Some(xmax) = version.xmax {
+                            max_here = max_here.max(xmax);
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot scan SSTable {} during open: {e}",
+                            table.path.display()
+                        ),
+                    )
+                })?;
+            for (key, bound) in warnings {
+                eprintln!(
+                    "warning: SSTable {} key '{key}': value looks like a version \
+                     envelope but its transaction ids are not plausible for this \
+                     database (old-envelope bound: {bound}); treating \
+                     it as plain V0.5 data instead",
+                    table.path.display()
+                );
+            }
+            max_txn_seen = max_txn_seen.max(max_here);
         }
         let mut chains: BTreeMap<String, Vec<Version>> = BTreeMap::new();
         let mut pending: HashMap<u64, BTreeMap<String, Option<String>>> = HashMap::new();
@@ -535,7 +614,7 @@ impl Engine {
                                 txn,
                                 value,
                                 old_envelope_limit,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -554,7 +633,7 @@ impl Engine {
                             LEGACY_XID,
                             value,
                             old_envelope_limit,
-                        ),
+                        )?,
                         Some(txn) => {
                             pending.entry(txn).or_default().insert(record.key, value);
                         }
@@ -603,6 +682,8 @@ impl Engine {
             flush_fail_once: false,
             wal_discarded_txns: count_discarded_txns.len() as u64,
             active_txns: HashMap::new(),
+            block_cache,
+            last_sstable_error: None,
             lock,
         })
     }
@@ -627,7 +708,7 @@ impl Engine {
         let txn = self.alloc_txn_id();
         self.wal.append(&WalRecord::put_txn(txn, key, value))?;
         self.wal.append(&WalRecord::commit_count(txn, 1))?;
-        self.apply_committed_write(key, txn, Some(value.to_string()));
+        self.apply_committed_write(key, txn, Some(value.to_string()))?;
         self.committed.insert(txn);
         self.meta.puts += 1;
         // M3: the write is durable in the WAL already; a flush
@@ -661,7 +742,7 @@ impl Engine {
         self.wal
             .append(&WalRecord::commit_count(txn, writes.len() as u64))?;
         for (key, value) in writes {
-            self.apply_committed_write(key, txn, value.clone());
+            self.apply_committed_write(key, txn, value.clone())?;
             match value {
                 Some(_) => self.meta.puts += 1,
                 None => self.meta.deletes += 1,
@@ -698,7 +779,7 @@ impl Engine {
         let txn = self.alloc_txn_id();
         self.wal.append(&WalRecord::del_txn(txn, key))?;
         self.wal.append(&WalRecord::commit_count(txn, 1))?;
-        self.apply_committed_write(key, txn, None);
+        self.apply_committed_write(key, txn, None)?;
         self.committed.insert(txn);
         self.meta.deletes += 1;
         // M3: see `swallow_flush_error`.
@@ -718,20 +799,67 @@ impl Engine {
     /// hook): the number of versions the read path actually
     /// merges across all layers, after dedupe. A key written 5
     /// times and flushed after each write must report 5, however
-    /// many flushes happened.
+    /// many flushes happened. A corrupt SSTable reports 0 and
+    /// logs loudly (see `get`).
     pub fn version_chain_len(&self, key: &str) -> usize {
-        self.chain_for(key).len()
+        self.chain_for_or_warn(key).len()
     }
 
     /// Read the latest COMMITTED value of a key (a fresh snapshot:
     /// every statement outside a transaction sees the newest
     /// committed data). Snapshot reads use `txn_get` /
     /// `txn_scan_prefix` instead.
+    ///
+    /// V0.12: a corrupt SSTable block is reported loudly on
+    /// stderr and recorded for `stats` (see `get_checked`),
+    /// and this returns `None` — it never returns a wrong
+    /// value. Callers that can return an error should use
+    /// `get_checked` instead.
     pub fn get(&mut self, key: &str) -> Option<String> {
         self.meta.gets += 1;
+        match self.get_checked(key) {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln!("warning: get '{key}' failed: SSTable read error: {e}");
+                self.last_sstable_error = Some(e.to_string());
+                None
+            }
+        }
+    }
+
+    /// Like `get`, but a corrupt SSTable block is an error.
+    pub fn get_checked(&mut self, key: &str) -> std::io::Result<Option<String>> {
         let snapshot = self.current_snapshot();
-        let chain = self.chain_for(key);
-        resolve_visible(&chain, &snapshot, None, &|xid| self.is_committed(xid))
+        let chain = self.chain_for(key)?;
+        Ok(resolve_visible(&chain, &snapshot, None, &|xid| {
+            self.is_committed(xid)
+        }))
+    }
+
+    /// The last SSTable read error seen on a path that cannot
+    /// return one (`get` / `scan_prefix`), if any.
+    pub fn sstable_read_error(&self) -> Option<&str> {
+        self.last_sstable_error.as_deref()
+    }
+
+    /// Bytes all SSTables currently hold in memory (V0.12):
+    /// Bloom filters + sparse indexes per table, plus the
+    /// shared block cache counted ONCE (it is shared by all
+    /// tables — see `SsTable::memory_bytes_no_cache`).
+    pub fn sstable_memory_bytes(&self) -> usize {
+        self.sstables
+            .iter()
+            .map(SsTable::memory_bytes_no_cache)
+            .sum::<usize>()
+            + self.block_cache_stats().bytes
+    }
+
+    /// Statistics of the shared block cache (V0.12).
+    pub fn block_cache_stats(&self) -> BlockCacheStats {
+        self.block_cache
+            .lock()
+            .map(|c| c.stats())
+            .unwrap_or_default()
     }
 
     /// Flush the memtable to a new SSTable (also used by `maybe_flush`).
@@ -778,7 +906,7 @@ impl Engine {
             // Re-writing it would store every version twice.
             let mut flushed: BTreeSet<u64> = BTreeSet::new();
             for table in &self.sstables {
-                if let Some(found) = table.get(&key) {
+                if let Some(found) = table.get(&key)? {
                     for version in self.decode_stored(found.as_deref()) {
                         flushed.insert(version.xmin);
                     }
@@ -811,7 +939,17 @@ impl Engine {
         let id = self.next_sst_id;
         self.next_sst_id += 1;
         let path = sstable_path(&self.dir, id);
-        let table = SsTable::write(&path, id, &delta)?;
+        // V0.12: the new table joins the engine's shared block
+        // cache (it is written in the V2 blocked format).
+        let table = SsTable::write_with_options(
+            &path,
+            id,
+            &delta,
+            WriteOptions {
+                block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                cache: Some(Arc::clone(&self.block_cache)),
+            },
+        )?;
         // V0.11 (review finding 1): commit the new table in the
         // manifest BEFORE the WAL is cleared and the memtable is
         // dropped. If this write fails, the flush fails with the
@@ -950,11 +1088,12 @@ impl Engine {
         // Oldest layer first, so each key's versions concatenate in
         // chain order (oldest -> newest); `dedupe_chain` collapses
         // any version the old flush bug stored twice (B1).
+        // V0.12: entries stream in one block at a time.
         let mut merged: BTreeMap<String, Vec<Version>> = BTreeMap::new();
         for table in self.sstables.iter().rev() {
-            for (k, v) in &table.entries {
+            for (k, v) in table.iter_entries()? {
                 merged
-                    .entry(k.clone())
+                    .entry(k)
                     .or_default()
                     .extend(self.decode_stored(v.as_deref()));
             }
@@ -981,13 +1120,43 @@ impl Engine {
         let id = self.next_sst_id;
         self.next_sst_id += 1;
         let path = sstable_path(&self.dir, id);
-        let new_table = SsTable::write(&path, id, &live)?;
+        // V0.12: the merged table is V2 and joins the shared cache.
+        let new_table = SsTable::write_with_options(
+            &path,
+            id,
+            &live,
+            WriteOptions {
+                block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                cache: Some(Arc::clone(&self.block_cache)),
+            },
+        )?;
         Self::crash_hook("ZENO_CRASH_AFTER_NEW_TABLE");
         write_manifest(&self.dir, &[id])?;
+        // m3 (V0.12 fix): the in-memory live set switches to
+        // the new generation HERE, immediately after the
+        // manifest commit and BEFORE the old files are
+        // deleted. The old order (delete, sync, then assign)
+        // left the engine running on the old tables when a
+        // delete or the directory sync failed — and the next
+        // flush could then overwrite the manifest with the
+        // stale live set, resurrecting deleted data. Now a
+        // failed delete/sync still leaves memory agreeing
+        // with the manifest: only the new table is live.
+        // (A crash anywhere in this window is covered by the
+        // manifest either way — see the `compact` docs.)
+        let old_ids: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
+        self.sstables = vec![new_table];
+        // m1: the old tables' blocks must leave the shared
+        // cache with their files — dead blocks must not
+        // survive the table they came from.
+        if let Ok(mut cache) = self.block_cache.lock() {
+            for old_id in &old_ids {
+                cache.invalidate_table(*old_id);
+            }
+        }
         Self::crash_hook("ZENO_CRASH_AFTER_MANIFEST");
         self.delete_old_sstables(id)?;
         sync_dir(&self.dir)?;
-        self.sstables = vec![new_table];
         // No transaction is live (checked above), so every id
         // below `next_txn_id` is covered by the watermark now:
         // the committed/aborted sets can be emptied (M5).
@@ -1049,9 +1218,9 @@ impl Engine {
         }
         let mut merged: BTreeMap<String, Vec<Version>> = BTreeMap::new();
         for table in self.sstables.iter().rev() {
-            for (k, v) in &table.entries {
+            for (k, v) in table.iter_entries()? {
                 merged
-                    .entry(k.clone())
+                    .entry(k)
                     .or_default()
                     .extend(self.decode_stored(v.as_deref()));
             }
@@ -1096,13 +1265,34 @@ impl Engine {
         let id = self.next_sst_id;
         self.next_sst_id += 1;
         let path = sstable_path(&self.dir, id);
-        let new_table = SsTable::write(&path, id, &live)?;
+        // V0.12: the merged table is V2 and joins the shared cache.
+        let new_table = SsTable::write_with_options(
+            &path,
+            id,
+            &live,
+            WriteOptions {
+                block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                cache: Some(Arc::clone(&self.block_cache)),
+            },
+        )?;
         Self::crash_hook("ZENO_CRASH_AFTER_NEW_TABLE");
         write_manifest(&self.dir, &[id])?;
+        // m3 (V0.12 fix — see `compact`): switch the
+        // in-memory live set to the new generation
+        // immediately after the manifest commit, before the
+        // old files are deleted, so a failed delete/sync
+        // cannot leave memory disagreeing with the manifest.
+        let old_ids: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
+        self.sstables = vec![new_table];
+        // m1: drop the old tables' blocks from the cache.
+        if let Ok(mut cache) = self.block_cache.lock() {
+            for old_id in &old_ids {
+                cache.invalidate_table(*old_id);
+            }
+        }
         Self::crash_hook("ZENO_CRASH_AFTER_MANIFEST");
         self.delete_old_sstables(id)?;
         sync_dir(&self.dir)?;
-        self.sstables = vec![new_table];
         self.meta.vacuums += 1;
         Ok(VacuumReport {
             pruned_versions: pruned,
@@ -1146,18 +1336,36 @@ impl Engine {
     /// newest COMMITTED value per key, in sorted key order. A fresh
     /// snapshot: this is the autocommit read path. Snapshot reads
     /// use `txn_scan_prefix` instead.
+    ///
+    /// V0.12: a corrupt SSTable block is reported loudly and
+    /// recorded (see `get`); the scan then returns the rows it
+    /// could read. Callers that can return an error should use
+    /// `scan_prefix_checked` instead — that is what the table
+    /// store (and therefore SQL `SELECT`) uses.
     pub fn scan_prefix(&mut self, prefix: &str) -> Vec<(String, String)> {
+        match self.scan_prefix_checked(prefix) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("warning: scan_prefix '{prefix}' failed: SSTable read error: {e}");
+                self.last_sstable_error = Some(e.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Like `scan_prefix`, but a corrupt SSTable block is an error.
+    pub fn scan_prefix_checked(&mut self, prefix: &str) -> std::io::Result<Vec<(String, String)>> {
         let snapshot = self.current_snapshot();
         let mut out = Vec::new();
-        for key in self.keys_with_prefix(prefix) {
-            let chain = self.chain_for(&key);
+        for key in self.keys_with_prefix_checked(prefix)? {
+            let chain = self.chain_for(&key)?;
             if let Some(value) =
                 resolve_visible(&chain, &snapshot, None, &|xid| self.is_committed(xid))
             {
                 out.push((key, value));
             }
         }
-        out
+        Ok(out)
     }
 
     /// Raw scan including deleted keys (used by tests to verify a
@@ -1168,7 +1376,7 @@ impl Engine {
     pub fn scan_prefix_raw(&self, prefix: &str) -> Vec<(String, Option<String>)> {
         let mut out = Vec::new();
         for key in self.keys_with_prefix(prefix) {
-            let chain = self.chain_for(&key);
+            let chain = self.chain_for_or_warn(&key);
             if let Some(newest) = newest_version(&chain) {
                 out.push((key, newest.value.clone()));
             }
@@ -1179,18 +1387,32 @@ impl Engine {
     /// Every key with `prefix` in any layer (memtable + SSTables),
     /// deduplicated, in sorted order. The layers hold version
     /// envelopes, not plain values, so this only collects keys —
-    /// callers resolve each key's chain themselves.
+    /// callers resolve each key's chain themselves. A corrupt
+    /// SSTable block is reported loudly and that table is
+    /// skipped (see `scan_prefix`); `keys_with_prefix_checked`
+    /// returns the error instead.
     fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        match self.keys_with_prefix_checked(prefix) {
+            Ok(keys) => keys,
+            Err(e) => {
+                eprintln!("warning: keys_with_prefix '{prefix}' failed: SSTable read error: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Like `keys_with_prefix`, but a corrupt SSTable block is an error.
+    fn keys_with_prefix_checked(&self, prefix: &str) -> std::io::Result<Vec<String>> {
         let mut keys: BTreeSet<String> = BTreeSet::new();
         for (k, _) in self.memtable.scan_prefix(prefix) {
             keys.insert(k);
         }
         for table in &self.sstables {
-            for (k, _) in table.scan_prefix(prefix) {
+            for (k, _) in table.scan_prefix(prefix)? {
                 keys.insert(k);
             }
         }
-        keys.into_iter().collect()
+        Ok(keys.into_iter().collect())
     }
 
     pub fn stats(&self) -> Stats {
@@ -1211,6 +1433,10 @@ impl Engine {
             committed_txns: self.committed.len(),
             vacuums: self.meta.vacuums,
             wal_discarded_txns: self.wal_discarded_txns,
+            block_cache: self.block_cache_stats(),
+            sstable_memory_bytes: self.sstable_memory_bytes(),
+            sstable_disk_bytes: self.sstables.iter().map(SsTable::file_len).sum(),
+            sstable_read_error: self.last_sstable_error.clone(),
         }
     }
 
@@ -1297,25 +1523,45 @@ impl Engine {
     /// — by the old flush bug, or by a delta flush re-writing a
     /// version whose `xmax` changed — appears once, with the
     /// newest layer's copy winning.
-    fn chain_for(&self, key: &str) -> Vec<Version> {
+    /// A corrupt SSTable block is an error (V0.12).
+    fn chain_for(&self, key: &str) -> std::io::Result<Vec<Version>> {
         let mut layers = Vec::new();
         for table in self.sstables.iter().rev() {
-            if let Some(found) = table.get(key) {
+            if let Some(found) = table.get(key)? {
                 layers.push(self.decode_stored(found.as_deref()));
             }
         }
         if let Some(found) = self.memtable.get(key) {
             layers.push(self.decode_stored(found.as_deref()));
         }
-        dedupe_chain(layers)
+        Ok(dedupe_chain(layers))
+    }
+
+    /// Like `chain_for`, for callers that cannot return an
+    /// error (`get`, `scan_prefix_raw`, `version_chain_len`):
+    /// a corrupt block is reported loudly and the chain comes
+    /// back empty — never a wrong value.
+    fn chain_for_or_warn(&self, key: &str) -> Vec<Version> {
+        match self.chain_for(key) {
+            Ok(chain) => chain,
+            Err(e) => {
+                eprintln!("warning: chain_for '{key}' failed: SSTable read error: {e}");
+                Vec::new()
+            }
+        }
     }
 
     /// Append a committed version to a key's chain in the
     /// memtable: the previous newest version gets `xmax = xmin`,
     /// then the new version is pushed and the whole chain is
     /// re-encoded as the key's envelope value.
-    fn apply_committed_write(&mut self, key: &str, xmin: u64, value: Option<String>) {
-        let mut chain = self.chain_for(key);
+    fn apply_committed_write(
+        &mut self,
+        key: &str,
+        xmin: u64,
+        value: Option<String>,
+    ) -> std::io::Result<()> {
+        let mut chain = self.chain_for(key)?;
         if let Some(last) = chain.last_mut() {
             if last.xmax.is_none() {
                 last.xmax = Some(xmin);
@@ -1323,6 +1569,7 @@ impl Engine {
         }
         chain.push(Version::new(xmin, value));
         self.memtable.put(key, &encode_chain(&chain));
+        Ok(())
     }
 
     /// BEGIN: allocate an id and take its snapshot (the next id to
@@ -1382,7 +1629,7 @@ impl Engine {
             }
             t.snapshot.clone()
         };
-        let chain = self.chain_for(key);
+        let chain = self.chain_for(key).map_err(|e| e.to_string())?;
         Ok(resolve_visible(&chain, &snapshot, Some(txn), &|xid| {
             self.is_committed(xid)
         }))
@@ -1412,7 +1659,9 @@ impl Engine {
             )
         };
         let mut out = Vec::new();
-        let layer_keys = self.keys_with_prefix(prefix);
+        let layer_keys = self
+            .keys_with_prefix_checked(prefix)
+            .map_err(|e| e.to_string())?;
         for key in &layer_keys {
             if let Some(value) = buffered.get(key) {
                 if let Some(value) = value {
@@ -1420,7 +1669,7 @@ impl Engine {
                 }
                 continue;
             }
-            let chain = self.chain_for(key);
+            let chain = self.chain_for(key).map_err(|e| e.to_string())?;
             if let Some(value) =
                 resolve_visible(&chain, &snapshot, Some(txn), &|xid| self.is_committed(xid))
             {
@@ -1461,7 +1710,7 @@ impl Engine {
             .remove(&txn)
             .ok_or_else(|| CommitError::Unknown(Self::no_such_txn(txn)))?;
         for key in txn_data.writes.keys() {
-            let chain = self.chain_for(key);
+            let chain = self.chain_for(key).map_err(CommitError::Io)?;
             if let Some(newest) = newest_version(&chain) {
                 let xmin = newest.xmin;
                 if xmin != LEGACY_XID
@@ -1493,7 +1742,10 @@ impl Engine {
             return Err(CommitError::Io(e));
         }
         for (key, value) in &txn_data.writes {
-            self.apply_committed_write(key, txn, value.clone());
+            if let Err(e) = self.apply_committed_write(key, txn, value.clone()) {
+                self.aborted.insert(txn);
+                return Err(CommitError::Io(e));
+            }
             match value {
                 Some(_) => self.meta.puts += 1,
                 None => self.meta.deletes += 1,
@@ -1633,16 +1885,35 @@ fn apply_write(
     xmin: u64,
     value: Option<String>,
     old_envelope_limit: Option<u64>,
-) {
-    let chain = chains.entry(key.to_string()).or_insert_with(|| {
+) -> std::io::Result<()> {
+    if !chains.contains_key(key) {
         let mut chain = Vec::new();
         for table in sstables.iter().rev() {
-            if let Some(found) = table.get(key) {
-                chain.extend(decode_chain_limited(found.as_deref(), old_envelope_limit));
+            // V0.12: a corrupt block while seeding a chain
+            // must not wedge the whole open (the V0.11
+            // quarantine policy: a bad SSTable never blocks
+            // the database). Warn loudly, seed nothing from
+            // that table for this key — the WAL's own versions
+            // still apply below — and let later reads of the
+            // key fail with the checksum error, so the
+            // corruption is never silent.
+            match table.get(key) {
+                Ok(Some(found)) => {
+                    chain.extend(decode_chain_limited(found.as_deref(), old_envelope_limit));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "warning: WAL replay: cannot seed key '{key}' from SSTable {} ({e}); \
+                         the SSTable's versions of this key are unavailable, WAL versions still apply",
+                        table.path.display()
+                    );
+                }
             }
         }
-        dedupe_chain(vec![chain])
-    });
+        chains.insert(key.to_string(), dedupe_chain(vec![chain]));
+    }
+    let chain = chains.get_mut(key).expect("key was just inserted");
     // Idempotent replay: a crash between the SSTable write of a
     // flush and the WAL clear leaves the same version in both
     // places. If this (non-legacy) `xmin` is already in the
@@ -1653,7 +1924,7 @@ fn apply_write(
     // one key legitimately share `xmin 0`, each superseding the
     // previous — `dedupe_chain` keeps the last of them.
     if xmin != LEGACY_XID && chain.iter().any(|v| v.xmin == xmin) {
-        return;
+        return Ok(());
     }
     if let Some(last) = chain.last_mut() {
         if last.xmax.is_none() {
@@ -1661,6 +1932,21 @@ fn apply_write(
         }
     }
     chain.push(Version::new(xmin, value));
+    Ok(())
+}
+
+/// Block-cache limit in MiB from `ZENO_BLOCK_CACHE_MB` (V0.12):
+/// missing, unparsable or zero means the default; clamped to
+/// 1..=1024 MiB. The `serve`/`bench` CLIs set the same value
+/// with `--block-cache-mb`, which takes precedence over the
+/// environment (see `main.rs` / `pgwire.rs`).
+fn block_cache_mb_from_env() -> usize {
+    std::env::var("ZENO_BLOCK_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_BLOCK_CACHE_MB)
+        .clamp(1, 1024)
 }
 
 impl Engine {

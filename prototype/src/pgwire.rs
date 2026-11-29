@@ -400,6 +400,10 @@ pub struct ServeOptions {
     /// the same snapshot-safe `Engine::vacuum` the `VACUUM`
     /// statement runs — a live snapshot's data is never pruned.
     pub vacuum_interval_secs: Option<u64>,
+    /// Block-cache limit in MiB (V0.12, `--block-cache-mb`):
+    /// `Some(n)` overrides `ZENO_BLOCK_CACHE_MB` and the
+    /// 32 MiB default; `None` leaves the default in place.
+    pub block_cache_mb: Option<usize>,
 }
 
 /// Default connection limit for `serve` (also the CLI default).
@@ -414,6 +418,7 @@ impl Default for ServeOptions {
             tls: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             vacuum_interval_secs: Some(DEFAULT_VACUUM_INTERVAL_SECS),
+            block_cache_mb: None,
         }
     }
 }
@@ -424,7 +429,13 @@ impl Default for ServeOptions {
 /// Binding loopback only is deliberate: trust auth (no password) is
 /// only acceptable on the local machine — see the README warning.
 pub fn serve(data_dir: &Path, port: u16, opts: &ServeOptions) -> std::io::Result<()> {
-    let engine = Engine::open(data_dir)?;
+    // V0.12: an explicit `--block-cache-mb` overrides the
+    // environment/default limit; otherwise `Engine::open`
+    // reads `ZENO_BLOCK_CACHE_MB` (default 32 MiB).
+    let engine = match opts.block_cache_mb {
+        Some(mb) => Engine::open_with_block_cache(data_dir, mb)?,
+        None => Engine::open(data_dir)?,
+    };
     let tables = TableStore::open(data_dir)?;
     // Fail closed: a corrupt users.json must never silently
     // become trust auth (that would switch password auth off). A
@@ -446,7 +457,7 @@ pub fn serve(data_dir: &Path, port: u16, opts: &ServeOptions) -> std::io::Result
     }));
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     println!(
-        "zeno 0.11.0 listening on 127.0.0.1:{} (data dir: {})",
+        "zeno 0.12.0 listening on 127.0.0.1:{} (data dir: {})",
         port,
         data_dir.display()
     );
@@ -2021,7 +2032,7 @@ pub(crate) fn classify_statement(tokens: &[Token]) -> Result<StmtKind, SqlError>
         "DROP" | "ALTER" | "SET" | "SHOW" | "GRANT" | "REVOKE" | "TRUNCATE" | "COPY"
         | "EXPLAIN" => Err(sql_err(
             "0A000",
-            format!("{first} is not supported in Zeno 0.11.0 (only CREATE TABLE, INSERT, UPDATE, SELECT, DELETE, VACUUM, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT, ROLLBACK TO SAVEPOINT)"),
+            format!("{first} is not supported in Zeno 0.12.0 (only CREATE TABLE, INSERT, UPDATE, SELECT, DELETE, VACUUM, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT, ROLLBACK TO SAVEPOINT)"),
         )),
         "" => Ok(StmtKind::Empty),
         other => Err(sql_err(
@@ -2345,10 +2356,10 @@ fn to_filter(table: &str, conditions: &[crate::parser::Condition]) -> Result<Row
                 match &cond.rhs {
                     crate::parser::CondRhs::Column(_) => {
                         "a column-to-column comparison is not supported in UPDATE / DELETE \
-                         in Zeno 0.11.0 — use a literal value"
+                         in Zeno 0.12.0 — use a literal value"
                     }
                     _ => {
-                        "subqueries are not supported in UPDATE / DELETE in Zeno 0.11.0 — \
+                        "subqueries are not supported in UPDATE / DELETE in Zeno 0.12.0 — \
                          use a literal value"
                     }
                 },
@@ -2391,7 +2402,7 @@ fn exec_create_ast(
     if session.txn.is_some() {
         return Err(sql_err(
             "0A000",
-            "CREATE TABLE is not supported inside a transaction in Zeno 0.11.0 \
+            "CREATE TABLE is not supported inside a transaction in Zeno 0.12.0 \
              (DDL is not versioned — run it outside a transaction, after COMMIT or ROLLBACK)",
         ));
     }
@@ -2688,7 +2699,7 @@ fn exec_begin(
         return Err(sql_err(
             "25001",
             "already in a transaction — COMMIT or ROLLBACK first \
-             (Zeno 0.11.0 has no nested transactions)",
+             (Zeno 0.12.0 has no nested transactions)",
         ));
     }
     // Poison recovery (V0.5): see `recover_lock`.
@@ -2934,7 +2945,7 @@ fn exec_vacuum(
     session: &mut Session,
 ) -> Result<StmtOutcome, SqlError> {
     if tokens.len() != 1 {
-        return Err(sql_err("42601", "VACUUM takes no arguments in Zeno 0.11.0"));
+        return Err(sql_err("42601", "VACUUM takes no arguments in Zeno 0.12.0"));
     }
     if session.txn.is_some() {
         return Err(sql_err(

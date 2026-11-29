@@ -1,4 +1,4 @@
-# Zeno — One Engine, All Data (V0.11 prototype)
+# Zeno — One Engine, All Data (V0.12 prototype)
 
 > **Zeno is a hybrid SQL + JSON database in Rust — not ZenoDB (Lantern, Go
 > time-series) and not ZenDB.** The name was chosen knowing those exist.
@@ -17,9 +17,15 @@ compaction/vacuum commit protocol, WAL namespace durability,
 absolute deadlines for slow clients, real SQL NULLs, unambiguous
 document keys, and 42703 for unknown WHERE columns — on top of
 the V0.10 SELECT-list subqueries (see "What is new in V0.11"
-and "What is new in V0.10"). **No new SQL features, no hash
-join, no benchmark comparison in this version — it is about
-being right, not being fast.**
+and "What is new in V0.10"). V0.12 is the **baseline-benchmark
++ disk-backed-SSTable release** (see "What is new in V0.12"):
+SSTables are blocked on disk with a sparse index and a bounded
+block cache, so open no longer loads whole tables into memory,
+and `zeno bench` now publishes a versioned, reproducible
+baseline in `docs/BENCHMARKS.md`. **No new SQL features, no
+hash join, no benchmark comparison in this version — the
+comparison still needs a PostgreSQL / MongoDB to compare
+against, and neither is installed here.**
 
 > **⚠️ LOCAL PROTOTYPE ONLY. With no users configured, `zeno serve`
 > accepts EVERY local client with NO password (trust auth) and
@@ -32,6 +38,161 @@ being right, not being fast.**
 > shared machine, and never use it in production. Anyone on the
 > same machine can read and change all your data. See "Password
 > auth (SCRAM-SHA-256)" and "TLS" below.**
+
+## What is new in V0.12
+
+- **Disk-backed SSTable blocks/cache — SSTables are no longer
+  fully loaded into memory on open.** A new V3 SSTable format
+  (`ZENO-SSTABLE-3`, see "SSTable format" below — V2 was the
+  first V0.12 format, superseded by V3 after review: V3 adds
+  a CRC32 over the header and one over the sparse index, so
+  the Bloom filter, `max_txn` and index entries are
+  checksum-protected; V2 files still open on a legacy path)
+  stores entries in sorted blocks (default 4 KiB — chosen by
+  measurement, see `docs/BENCHMARKS.md`: 4 KiB beat 64 KiB on
+  point-read throughput and p99, while 64 KiB won median/p95
+  and full scans), with a sparse index (first key of each
+  block → file offset) so a point read loads exactly one
+  block, and a bounded LRU block cache shared by the whole
+  engine (default 32 MiB; `--block-cache-mb N` for `serve` /
+  `bench` and for one-shot commands, or the
+  `ZENO_BLOCK_CACHE_MB` environment variable, 1–1024 MiB).
+  The Bloom filter is kept — a key that definitely is not in
+  a table still skips it without a disk read. Every block
+  carries a CRC32, and every record inside it carries its
+  own CRC32 too: a corrupt block fails the read with a
+  checksum error, never with wrong data (the checked read
+  paths — SQL `SELECT`, `txn_get`, `commit`, `flush`,
+  `compact`, `vacuum`, CLI `get`, `doc get` / `doc find` —
+  return the error; the unchecked `get` / `scan_prefix`
+  report it loudly and record it in `stats`). `zeno stats` now shows SSTable
+  memory vs disk bytes and block-cache hits / misses /
+  evictions. Measured on the same 50,000-key x 1 KiB
+  dataset: open + `get` went from 0.24 s / 65.2 MiB RSS
+  (V0.11) to 0.010 s / 11.1–11.5 MiB RSS, with 833,604
+  bytes held in memory vs 58,865,096 on disk; reopening
+  1540 SSTables takes 25 ms. Honest cost: small-op
+  throughput is lower than V0.11 (put 27,902 → 19,568
+  ops/s at 10,000 rows) and compaction of a 55 MB dataset
+  takes ~1.9 s instead of ~0.6 s — checksums + block
+  assembly are not free. See `docs/BENCHMARKS.md`.
+- **Baseline benchmark (versioned, reproducible).**
+  `zeno bench` (full run) now also measures small vs large
+  values, sequential vs random reads, mixed read/write
+  (80/20), full scans, 1/4/16 concurrent clients (threads
+  sharing one engine behind a Mutex — flat total
+  throughput, as a single lock predicts), the 4 KiB vs
+  64 KiB block-size comparison, recovery (reopen) time,
+  compaction time, memory, disk use and write
+  amplification (1.14x, isolated measurement) — all with
+  p50/p95/p99, never an average alone. `--quick` runs only
+  the original row-count section. Results are recorded in
+  `docs/BENCHMARKS.md` with machine, Zeno version and exact
+  command. PostgreSQL / MongoDB are still not installed
+  here, so there is still no comparison — the file says so
+  plainly, and no comparison number is claimed.
+- **V0.11 data still opens — and V0.12's first V2 files too.**
+  V1 SSTables (`ZENO-SSTABLE-1`) are read by a backward-compatible
+  reader (loaded whole, as before); the first flush /
+  compaction after the upgrade writes V3 tables, and a
+  compaction rewrites everything into V3. A directory
+  written by V0.11 opens under V0.12 with all its data —
+  regression-tested (`v12_v011_legacy_sstable_opens_and_migrates`).
+  The same holds for V2 files (`ZENO-SSTABLE-2`) written by the
+  first V0.12 build: they open through a legacy reader and are
+  rewritten as V3 by the next flush/compaction
+  (`v12fix_legacy_v2_directory_opens_and_compacts_to_v3`) — the
+  V3 format change does not strand V0.12 data. V2's routing
+  metadata (Bloom filter, sparse index, `max_txn`) has no
+  checksum of its own, so a tampered V2 file is only
+  structurally validated (sorted index, contiguous blocks);
+  V3 adds a CRC32 over the header and one over the sparse
+  index, so a flipped routing field fails `open` loudly
+  instead of reading as "not found" (V0.12 review fix, B1).
+  The V0.11 durability guarantees are unchanged: the
+  durable compaction manifest protocol
+  (`sst-manifest.json`: atomic write + fsync + rename +
+  dir sync, old SSTables deleted only after the new
+  generation is committed) and the WAL directory sync
+  are untouched — only the bytes *inside* an SSTable file
+  changed. The V0.11 crash-order tests
+  (`ZENO_CRASH_AFTER_NEW_TABLE` /
+  `ZENO_CRASH_AFTER_MANIFEST`) pass unchanged against V2
+  files. A V2 header also carries `max_txn` (the highest
+  transaction id in the table), so open recovers
+  `next_txn_id` without scanning entries.
+- **Still pending after V0.12 (Phase 3 work, not this
+  version):** group commit, and the remaining V1 items in
+  `docs/V1-READINESS.md` (2PC, more isolation levels,
+  secondary indexes, DDL in transactions, `psql`
+  verification, independent audit, and the PostgreSQL /
+  MongoDB comparison — which needs those databases
+  installed somewhere). No new SQL features in V0.12:
+  FROM-subqueries, RIGHT / FULL JOIN, UNION, OR, LIKE,
+  hash joins and LIMIT pushdown are all still pending,
+  exactly as before.
+- **Demo:** `demo.sh` section 18 writes a large dataset,
+  restarts the server, and shows memory use + startup time
+  + correct reads, then prints the bench baseline.
+
+## SSTable format (V0.12, fixed after review)
+
+- **V3 (`ZENO-SSTABLE-3`, written by `write` since the V0.12
+  review fix)**: line 1 the magic, line 2 a JSON header
+  (`version: 3`, `block_size`, `blocks`, `entries`, Bloom
+  filter hex, sparse-index offset/length, `max_txn`, plus
+  `header_crc` and `index_crc` — CRC32, 8 hex chars each:
+  `header_crc` covers the header itself (Bloom filter,
+  `max_txn`, index location), `index_crc` covers the sparse
+  index bytes), then the blocks back to back, then the
+  sparse index (one JSON line: first key, file offset,
+  length and CRC32 per block). `open` verifies both
+  checksums and validates the index structurally (first
+  keys strictly sorted, blocks contiguous from the byte
+  after the header, last block ending exactly at the index
+  offset, index ending one byte before EOF), so a flipped
+  routing field fails `open` loudly instead of reading as
+  "not found". Crafted headers cannot panic `open` either:
+  every offset/length addition is checked and header
+  counts are bounded by the real file size. A block is a
+  run of records; each record is `[u32 payload_len][u32
+  crc32(payload)][payload]` with the payload the same JSON
+  `{"k":...,"v":...}` as V1. Default block size 4 KiB
+  (measured — see `docs/BENCHMARKS.md`); a single record
+  bigger than the target gets a block of its own, never
+  split. Format version + checksums mean a future format
+  change is detectable (an unknown version is refused at
+  open) and corruption is detectable (a bad checksum is an
+  error, never wrong data).
+- **V2 (`ZENO-SSTABLE-2`, read-only since the V0.12 review
+  fix)**: the format the first V0.12 build wrote — same
+  layout as V3 but without `header_crc` / `index_crc`.
+  Still opened (legacy path, structural validation only),
+  never written; the next flush/compaction rewrites a V2
+  table as V3. Its routing metadata is therefore weaker:
+  a tampered V2 Bloom/index/`max_txn` field can still slip
+  past open — that is exactly what the V3 checksums fix,
+  and why V2 is legacy, not current.
+- **V1 (`ZENO-SSTABLE-1`, read-only since V0.12)**: the old
+  text format (magic, Bloom hex, one JSON line per entry).
+  Still opened, entries loaded whole into memory; never
+  written any more.
+- **Block cache**: one LRU cache per engine, default 32 MiB
+  (`--block-cache-mb` / `ZENO_BLOCK_CACHE_MB`, 1–1024 MiB).
+  A block bigger than the whole cache is never stored. `stats`
+  reports hits / misses / evictions / bytes held.
+- **What open holds**: V2 — header + Bloom + sparse index +
+  cached blocks only (`stats` shows the bytes). V1 — all
+  entries, as before. Compaction still materialises the
+  merged map in memory (a pre-existing limit): a
+  multi-gigabyte compaction needs gigabytes of RAM, which
+  is why no larger-than-RAM dataset was measured yet (see
+  `docs/BENCHMARKS.md`). The V2 *write* path also assembles
+  the whole file image in memory before writing it out —
+  fine for a flush (64 entries), the same merged-map cost
+  again for a compaction.
+- **mmap**: not used. Reads are plain file I/O (`read_at`).
+  No mmap experiment was run, so no mmap claim is made.
 
 ## What is new in V0.11
 

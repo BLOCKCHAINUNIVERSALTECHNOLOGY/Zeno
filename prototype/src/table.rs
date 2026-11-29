@@ -719,7 +719,12 @@ impl TableStore {
         }
         let scanned = match txn {
             Some(txn) => engine.txn_scan_prefix(txn, &key_prefix(name))?,
-            None => engine.scan_prefix(&key_prefix(name)),
+            // V0.12: the checked scan, so a corrupt SSTable
+            // block fails the SELECT with an error instead of
+            // silently returning fewer rows.
+            None => engine
+                .scan_prefix_checked(&key_prefix(name))
+                .map_err(|e| e.to_string())?,
         };
         let mut rows = Vec::new();
         for (key, value) in scanned {

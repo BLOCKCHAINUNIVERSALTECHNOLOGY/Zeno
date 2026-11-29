@@ -99,23 +99,33 @@ impl DocStore {
             .map_err(|e| e.to_string())
     }
 
-    /// Fetch one document as raw JSON text.
-    pub fn get(engine: &mut Engine, collection: &str, id: &str) -> Option<String> {
-        engine.get(&doc_key(collection, id))
+    /// Fetch one document as raw JSON text. Checked (V0.12
+    /// fix, M2): a corrupt SSTable block is an error, never a
+    /// silent "not found" — the unchecked `Engine::get` hid
+    /// exactly that, while CLI `get` and SQL `SELECT` already
+    /// used the checked path.
+    pub fn get(engine: &mut Engine, collection: &str, id: &str) -> Result<Option<String>, String> {
+        engine
+            .get_checked(&doc_key(collection, id))
+            .map_err(|e| e.to_string())
     }
 
     /// Find all documents in `collection` where field `field` equals
     /// `value` (string comparison against the JSON value rendered as a
-    /// string). Linear scan — no index in V0.1.
+    /// string). Linear scan — no index in V0.1. Checked (M2):
+    /// a corrupt block is an error, like `get` above.
     pub fn find(
         engine: &mut Engine,
         collection: &str,
         field: &str,
         value: &str,
-    ) -> Vec<(String, String)> {
+    ) -> Result<Vec<(String, String)>, String> {
         let prefix = key_prefix(collection);
         let mut out = Vec::new();
-        for (key, doc_json) in engine.scan_prefix(&prefix) {
+        for (key, doc_json) in engine
+            .scan_prefix_checked(&prefix)
+            .map_err(|e| e.to_string())?
+        {
             let Some(escaped_id) = key.strip_prefix(&prefix) else {
                 continue;
             };
@@ -134,7 +144,7 @@ impl DocStore {
                 out.push((id.to_string(), doc_json));
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -154,30 +164,50 @@ mod tests {
         DocStore::put(&mut engine, "a:b", "c", r#"{"x":"first"}"#).unwrap();
         DocStore::put(&mut engine, "a", "b:c", r#"{"x":"second"}"#).unwrap();
         assert_eq!(
-            DocStore::get(&mut engine, "a:b", "c").as_deref(),
+            DocStore::get(&mut engine, "a:b", "c").unwrap().as_deref(),
             Some(r#"{"x":"first"}"#)
         );
         assert_eq!(
-            DocStore::get(&mut engine, "a", "b:c").as_deref(),
+            DocStore::get(&mut engine, "a", "b:c").unwrap().as_deref(),
             Some(r#"{"x":"second"}"#)
         );
-        assert_eq!(DocStore::find(&mut engine, "a:b", "x", "first").len(), 1);
-        assert_eq!(DocStore::find(&mut engine, "a:b", "x", "second").len(), 0);
-        assert_eq!(DocStore::find(&mut engine, "a", "x", "second").len(), 1);
-        assert_eq!(DocStore::find(&mut engine, "a", "x", "first").len(), 0);
+        assert_eq!(
+            DocStore::find(&mut engine, "a:b", "x", "first")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            DocStore::find(&mut engine, "a:b", "x", "second")
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            DocStore::find(&mut engine, "a", "x", "second")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            DocStore::find(&mut engine, "a", "x", "first")
+                .unwrap()
+                .len(),
+            0
+        );
         // `find` hands back the real id, not the escaped form.
-        let hits = DocStore::find(&mut engine, "a", "x", "second");
+        let hits = DocStore::find(&mut engine, "a", "x", "second").unwrap();
         assert_eq!(hits[0].0, "b:c");
         // A `%` in a name escapes too, and does not collide with
         // an already-escaped-looking name.
         DocStore::put(&mut engine, "p%q", "1", r#"{"x":"pct"}"#).unwrap();
         DocStore::put(&mut engine, "p", "%q1", r#"{"x":"other"}"#).unwrap();
         assert_eq!(
-            DocStore::get(&mut engine, "p%q", "1").as_deref(),
+            DocStore::get(&mut engine, "p%q", "1").unwrap().as_deref(),
             Some(r#"{"x":"pct"}"#)
         );
         assert_eq!(
-            DocStore::get(&mut engine, "p", "%q1").as_deref(),
+            DocStore::get(&mut engine, "p", "%q1").unwrap().as_deref(),
             Some(r#"{"x":"other"}"#)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -195,11 +225,15 @@ mod tests {
             .put_internal("doc:profiles:u1", r#"{"name":"Sanjay"}"#)
             .unwrap();
         assert_eq!(
-            DocStore::get(&mut engine, "profiles", "u1").as_deref(),
+            DocStore::get(&mut engine, "profiles", "u1")
+                .unwrap()
+                .as_deref(),
             Some(r#"{"name":"Sanjay"}"#)
         );
         assert_eq!(
-            DocStore::find(&mut engine, "profiles", "name", "Sanjay").len(),
+            DocStore::find(&mut engine, "profiles", "name", "Sanjay")
+                .unwrap()
+                .len(),
             1
         );
         let _ = std::fs::remove_dir_all(&dir);

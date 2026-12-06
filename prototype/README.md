@@ -1,4 +1,4 @@
-# Zeno — One Engine, All Data (V0.12 prototype)
+# Zeno — One Engine, All Data (V0.13 prototype)
 
 > **Zeno is a hybrid SQL + JSON database in Rust — not ZenoDB (Lantern, Go
 > time-series) and not ZenDB.** The name was chosen knowing those exist.
@@ -22,10 +22,17 @@ and "What is new in V0.10"). V0.12 is the **baseline-benchmark
 SSTables are blocked on disk with a sparse index and a bounded
 block cache, so open no longer loads whole tables into memory,
 and `zeno bench` now publishes a versioned, reproducible
-baseline in `docs/BENCHMARKS.md`. **No new SQL features, no
-hash join, no benchmark comparison in this version — the
-comparison still needs a PostgreSQL / MongoDB to compare
-against, and neither is installed here.**
+baseline in `docs/BENCHMARKS.md`. V0.13 is the
+**group-commit + background-flush + measured-compaction
+release** (see "What is new in V0.13"): one WAL fsync group
+per write instead of two, flushes in a background thread so
+the write path no longer pays the flush, and compaction
+chosen by measurement — levelled by default, streaming,
+with raw-payload carry-over and a tombstone rule that only
+drops a delete marker at the bottom level. **No new SQL
+features, no hash join, no benchmark comparison in this
+version — the comparison still needs a PostgreSQL / MongoDB
+to compare against, and neither is installed here.**
 
 > **⚠️ LOCAL PROTOTYPE ONLY. With no users configured, `zeno serve`
 > accepts EVERY local client with NO password (trust auth) and
@@ -38,6 +45,179 @@ against, and neither is installed here.**
 > shared machine, and never use it in production. Anyone on the
 > same machine can read and change all your data. See "Password
 > auth (SCRAM-SHA-256)" and "TLS" below.**
+
+## What is new in V0.13
+
+- **Group commit — one WAL fsync group per write, not
+  two.** V0.12 wrote two WAL records per autocommit put
+  (write record, then commit record) and fsynced each one.
+  V0.13 writes both records in one `append_batch`: one
+  write + one fsync, and the client is acked only after
+  that fsync returns. A `put_batch` / multi-row autocommit
+  / transaction commit writes all its records plus one
+  commit record, split into groups of at most
+  `ZENO_GROUP_COMMIT_MAX` records (default 64) — the commit
+  record goes in the LAST group, and the writes are applied
+  to the memtable only after ALL groups succeed, so a crash
+  mid-batch replays none of it (no commit marker) and a
+  crash after replays all of it. A batch with one bad key
+  (e.g. a reserved `table:` prefix) fails BEFORE any WAL
+  write: no key of the batch is applied, and previously
+  committed writes are untouched. Measured: on this
+  machine's real disk, 200 single puts run at 86 ops/s
+  (median 11.5 ms — one ~11.5 ms fsync each) while the same
+  200 puts batched run at 4,158 ops/s (4 fsync groups) —
+  ~48x, and the whole gain is fsyncs not done. On tmpfs
+  the same comparison is 119,458 → 298,656 ops/s (2.5x).
+  See `docs/BENCHMARKS.md`.
+- **Sync vs async mode (`ZENO_SYNC_MODE`, default `sync`).
+  What each mode guarantees:**
+  - `sync` (default, always safe): every acked write is in
+    a WAL fsync group before the ack. A crash loses no
+    acked write. This is the only mode a database should
+    run in.
+  - `async`: acks come after the write reaches the OS, NOT
+    after an fsync — a crash (power loss, `kill -9`) CAN
+    lose acked writes. `ZENO_GROUP_COMMIT_MS` is the
+    background fsync interval in this mode (0 = fsync only
+    on flush / shutdown); `sync_wal()` is the explicit
+    durability point — it fsyncs the live WAL and every
+    rotated WAL generation still on disk (pending / failed
+    background flushes), not just the live file. The
+    background syncer is re-pointed at the new live WAL
+    file on every WAL rotation / flush, so its window
+    fsyncs always land on the live generation. Never the
+    default; use it only if you understand you are trading
+    durability for speed, and never for data you cannot lose.
+  - **Honest limit — cross-client window batching is NOT
+    implemented.** The engine holds one global lock, so a
+    put holding the lock can never wait for another
+    client's put to join its batch. `ZENO_GROUP_COMMIT_MS`
+    is real in async mode (the background fsync interval)
+    and is parsed, validated and reported in sync mode, but
+    in sync mode it does not collect writes across clients.
+    A non-zero value in sync mode now warns loudly on
+    stderr at open (it does nothing at all there), as does
+    any unparsable numeric `ZENO_*` value. The batching in
+    this version is per-call (`put_batch`, multi-row
+    autocommit, transaction commit). True cross-client
+    window batching needs the lock reworked and is V1 work
+    — it is not claimed here.
+- **Background flush — the write path no longer pays the
+  flush.** V0.12 flushed the memtable on the write that
+  filled it, and that put paid the whole flush (put p99
+  1,346 µs at 10,000 rows). V0.13 swaps the full memtable
+  out (it stays readable as an *immutable memtable* until
+  its SSTable commits), rotates the WAL
+  (`wal.log` → `wal-{gen:06}.log`, fresh `wal.log`, dir
+  sync — the rotated generation is replayed on open, so a
+  crash mid-flush loses nothing), and writes the SSTable
+  on a background thread. Measured (n=5000 puts, memtable
+  limit 64, tmpfs): p99 636.8 µs with the flush on the
+  write path → **158.6 µs** in the background (4x lower);
+  overall throughput is slightly lower with the
+  background flush on this 1.5-CPU sandbox (writer-thread
+  contention), so this is a latency win, not a throughput
+  win. Limits, all configurable:
+  - `ZENO_MEMTABLE_LIMIT` (entries, default 64) and
+    `ZENO_MEMTABLE_MB` (bytes, 0 = no byte limit; also the
+    `--memtable-mb N` flag, 0–1024) trigger a flush.
+  - `ZENO_BACKGROUND_FLUSH=0` restores the V0.12
+    behaviour (the filling write blocks until the flush
+    finishes).
+  - `ZENO_MAX_PENDING_FLUSHES` (default 2): when that many
+    flushes are in flight, a write waits for the oldest
+    one to finish before starting another — backpressure,
+    never data loss. An explicit `flush()` waits for every
+    in-flight flush before writing its own SSTable.
+  - **A failed background flush is retried, not forgotten.**
+    If the writer thread fails, the SSTable cannot be
+    opened, or the manifest commit fails, the flush's
+    immutable memtable stays readable (bound to its flush
+    by SSTable id — a later flush's success never drops an
+    earlier flush's memtable) and the failure is recorded
+    for a synchronous retry by the next `flush()` (which
+    `compact()`, `vacuum()` and shutdown call first). The
+    retry rewrites the SSTable from the immutable memtable
+    and commits it; only then is the immutable dropped and
+    the WAL generation deleted. While the retry itself
+    fails, `flush()` / `compact()` / `vacuum()` return an
+    error instead of clearing the WAL or dropping any
+    tombstone — a delete recorded after the failure can
+    never be compacted away while the old value still lives
+    in the failed immutable. A WAL generation replayed at
+    open is likewise deleted by the `flush()` that makes
+    its records durable in an SSTable, so a later compact
+    + reopen cannot resurrect its values. Regression tests:
+    `v13_failed_writer_flush_delete_compact_reopen_stays_deleted`,
+    `v13_failed_flush_second_flush_success_keeps_first_keys`,
+    `v13_failed_flush_retried_by_flush`,
+    `v13_compact_refuses_while_failed_flush_retry_fails`.
+  - `zeno stats` shows pending / completed background
+    flushes and the memtable byte count (approximate: it
+    overcounts repeated writes to the same key — the safe
+    direction for a trigger).
+- **Measured compaction — levelled by default, streaming,
+  with raw-payload carry-over.** Levelled vs tiered were
+  measured on the identical workload (3000 keys, 1500
+  rewrites, 750 deletes, L1 + L0): levelled compacts in
+  0.03 s to 1 SSTable and 531,286 bytes with sampled-get
+  median 1.3 µs; tiered compacts in 0.01 s but leaves 2
+  SSTables and 1,049,348 bytes with sampled-get median
+  4.2 µs. Tiered rewrites less (the L1 is untouched) but
+  keeps more disk and reads slower — so **levelled is the
+  default** (`compact`, `ZENO_COMPACTION_POLICY=levelled`);
+  tiered is available (`compact --policy tiered`,
+  `ZENO_COMPACTION_POLICY=tiered`) for write-heavy
+  workloads that compact often and read rarely. The merge
+  itself is **streaming** now: a k-way merge iterator
+  reads one block per input table and writes one record
+  at a time — the old materialised merge (whole merged
+  map in memory) is kept only for the benchmark
+  comparison. Measured on 20,000 keys x 1 KiB (~20 MB):
+  streaming 0.46 s with **0.0 MiB** peak-RSS growth vs
+  materialised 0.76 s with **+72.0 MiB**. Unchanged
+  records skip the JSON round-trip: when a key comes from
+  exactly one table with exactly one version, its stored
+  bytes are carried over verbatim (length + stored CRC +
+  payload). The streaming writer still holds the sparse
+  index (~45 bytes/block) + Bloom filter in memory, so
+  the claim is O(blocks + index), not O(1) — stated
+  precisely, not as "no memory".
+- **Tombstone rule — a delete marker is dropped only at
+  the bottom level.** The manifest (`sst-manifest.json`)
+  now names the L1 (bottom-level) SSTable as well as the
+  live set (old manifests without the field still open).
+  A levelled compact merges everything into a new L1 and
+  drops tombstones; a tiered compact merges only the L0
+  tables and KEEPS tombstones (an older version may live
+  in the untouched L1 below — dropping the marker would
+  resurrect it). `vacuum()` merges everything into a new
+  L1. Deleted data stays deleted after a crash and after
+  a restart — regression-tested
+  (`v13_tombstone_dropped_only_at_bottom_level`,
+  `v13_compact_crash_after_manifest_reopens_new_generation`).
+- **Benchmarks:** `zeno bench` (full run) now also
+  measures group commit on/off, background flush on/off,
+  levelled vs tiered, streaming vs materialised
+  compaction, and write amplification per policy — all in
+  `docs/BENCHMARKS.md` with machine, version and exact
+  command. `ZENO_BENCH_DIR` points the run at a real-disk
+  directory (kept afterwards) instead of `/tmp` (tmpfs,
+  where fsync is nearly free and group-commit numbers
+  would be meaningless). `zeno stats` now prints the
+  effective config line, the L1 table, memtable bytes,
+  pending / completed background flushes, WAL fsync
+  groups, and rotated-WAL corrupt lines. `demo.sh`
+  section 19 shows group commit + background flush +
+  measured compaction live.
+- **Still pending after V0.13:** cross-client group-commit
+  window batching (needs the lock reworked), `vacuum()`
+  still uses the materialised merge (streaming is for
+  `compact()` only), the remaining V1 items in
+  `docs/V1-READINESS.md`, and the PostgreSQL / MongoDB
+  comparison (neither installed here). No new SQL
+  features in V0.13.
 
 ## What is new in V0.12
 

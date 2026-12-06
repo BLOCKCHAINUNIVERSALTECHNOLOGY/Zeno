@@ -851,7 +851,7 @@ impl Parser {
                 t.line,
                 t.col,
                 format!(
-                    "{} is not supported in Zeno 0.12.0 — one SELECT per statement",
+                    "{} is not supported in Zeno 0.13.0 — one SELECT per statement",
                     t.word_upper()
                 ),
             ),
@@ -935,7 +935,7 @@ impl Parser {
                     t.line,
                     t.col,
                     format!(
-                        "function call {}(...) is not supported in Zeno 0.12.0 — use a literal value",
+                        "function call {}(...) is not supported in Zeno 0.13.0 — use a literal value",
                         t.word_upper()
                     ),
                 ));
@@ -966,7 +966,7 @@ impl Parser {
                 TokKind::Punct(p) if p == "(" => Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "a parenthesised value is not supported in Zeno 0.12.0 — use a literal value \
+                    "a parenthesised value is not supported in Zeno 0.13.0 — use a literal value \
                      (subqueries are only supported in WHERE, as IN (SELECT ...) or = (SELECT ...))",
                 )),
                 _ => Err(self.err_at(t, "a value")),
@@ -989,7 +989,7 @@ impl Parser {
             "WITH" => Err(ParseError::unsupported(
                 first.line,
                 first.col,
-                "WITH (common table expressions) is not supported in Zeno 0.12.0",
+                "WITH (common table expressions) is not supported in Zeno 0.13.0",
             )),
             other => Err(ParseError::syntax(
                 first.line,
@@ -1029,7 +1029,7 @@ impl Parser {
             return Err(ParseError::unsupported(
                 t.line,
                 t.col,
-                "subqueries in FROM are not supported in Zeno 0.12.0 — query a table directly",
+                "subqueries in FROM are not supported in Zeno 0.13.0 — query a table directly",
             ));
         }
         let table = self.expect_name()?;
@@ -1054,7 +1054,7 @@ impl Parser {
                             t.line,
                             t.col,
                             format!(
-                                "{} JOIN is not supported in Zeno 0.12.0 — use INNER JOIN or LEFT JOIN",
+                                "{} JOIN is not supported in Zeno 0.13.0 — use INNER JOIN or LEFT JOIN",
                                 t.word_upper()
                             ),
                         ));
@@ -1077,7 +1077,7 @@ impl Parser {
                     return Err(ParseError::unsupported(
                         t.line,
                         t.col,
-                        "ON with AND is not supported in Zeno 0.12.0 — only a single \
+                        "ON with AND is not supported in Zeno 0.13.0 — only a single \
                          `table.col = table.col` condition is supported",
                     ));
                 }
@@ -1108,7 +1108,7 @@ impl Parser {
                             t.line,
                             t.col,
                             "GROUP BY with a column position (GROUP BY 1) is not supported \
-                             in Zeno 0.12.0 — name the column",
+                             in Zeno 0.13.0 — name the column",
                         ));
                     }
                 }
@@ -1147,7 +1147,7 @@ impl Parser {
                                 t.line,
                                 t.col,
                                 "ORDER BY with a column position (ORDER BY 1) is not supported \
-                                 in Zeno 0.12.0 — name the column or output alias",
+                                 in Zeno 0.13.0 — name the column or output alias",
                             ));
                         }
                     }
@@ -1253,7 +1253,7 @@ impl Parser {
                     t.line,
                     t.col,
                     format!(
-                        "function call {}(...) is not supported in Zeno 0.12.0 — \
+                        "function call {}(...) is not supported in Zeno 0.13.0 — \
                          only COUNT, SUM, AVG, MIN, MAX exist",
                         t.word_upper()
                     ),
@@ -1308,7 +1308,7 @@ impl Parser {
                     t.line,
                     t.col,
                     format!(
-                        "{} (DISTINCT ...) is not supported in Zeno 0.12.0 — use {} without DISTINCT",
+                        "{} (DISTINCT ...) is not supported in Zeno 0.13.0 — use {} without DISTINCT",
                         func.name().to_ascii_uppercase(),
                         func.name().to_ascii_uppercase()
                     ),
@@ -1390,7 +1390,7 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "ON conditions must compare two columns in Zeno 0.12.0 — only \
+                    "ON conditions must compare two columns in Zeno 0.13.0 — only \
                      `table.col = table.col` is supported (a literal on either side is not supported)",
                 ));
             }
@@ -1415,7 +1415,7 @@ impl Parser {
                 line,
                 col,
                 message: format!(
-                    "subquery nesting too deep — Zeno 0.12.0 allows at most {MAX_SUBQUERY_DEPTH} \
+                    "subquery nesting too deep — Zeno 0.13.0 allows at most {MAX_SUBQUERY_DEPTH} \
                      levels of nested subqueries"
                 ),
             });
@@ -1502,7 +1502,7 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "OR in WHERE is not supported in Zeno 0.12.0 — use AND, or run two queries",
+                    "OR in WHERE is not supported in Zeno 0.13.0 — use AND, or run two queries",
                 ));
             }
         }
@@ -1518,7 +1518,7 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "EXISTS (SELECT ...) is not supported in Zeno 0.12.0 — \
+                    "EXISTS (SELECT ...) is not supported in Zeno 0.13.0 — \
                      use IN (SELECT ...) instead",
                 ));
             }
@@ -1544,7 +1544,7 @@ impl Parser {
                     return Err(ParseError::unsupported(
                         t.line,
                         t.col,
-                        "subqueries are not supported in UPDATE / DELETE in Zeno 0.12.0 — \
+                        "subqueries are not supported in UPDATE / DELETE in Zeno 0.13.0 — \
                          use a literal value",
                     ));
                 }
@@ -1566,7 +1566,7 @@ impl Parser {
                     return Err(ParseError::unsupported(
                         t.line,
                         t.col,
-                        "IN (...) with a list of literal values is not supported in Zeno 0.12.0 — \
+                        "IN (...) with a list of literal values is not supported in Zeno 0.13.0 — \
                          use IN (SELECT ...) instead",
                     ));
                 }
@@ -1612,14 +1612,14 @@ impl Parser {
                         return Err(ParseError::unsupported(
                             op_tok.line,
                             op_tok.col,
-                            "LIKE is not supported in Zeno 0.12.0 — no pattern matching yet (see README)",
+                            "LIKE is not supported in Zeno 0.13.0 — no pattern matching yet (see README)",
                         ));
                     }
                     "IS" => {
                         return Err(ParseError::unsupported(
                             op_tok.line,
                             op_tok.col,
-                            "IS [NOT] NULL is not supported yet in Zeno 0.12.0 — NULLs do exist \
+                            "IS [NOT] NULL is not supported yet in Zeno 0.13.0 — NULLs do exist \
                              in SELECT results (a LEFT JOIN miss, an empty subquery, an aggregate \
                              over no rows); only this syntax is not supported yet (see README)",
                         ));
@@ -1629,7 +1629,7 @@ impl Parser {
                             op_tok.line,
                             op_tok.col,
                             format!(
-                                "{} is not supported in Zeno 0.12.0 — use a plain comparison operator (=, !=, <, >, <=, >=)",
+                                "{} is not supported in Zeno 0.13.0 — use a plain comparison operator (=, !=, <, >, <=, >=)",
                                 op_tok.word_upper()
                             ),
                         ));
@@ -1657,7 +1657,7 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "subqueries are not supported in UPDATE / DELETE in Zeno 0.12.0 — \
+                    "subqueries are not supported in UPDATE / DELETE in Zeno 0.13.0 — \
                      use a literal value",
                 ));
             }
@@ -1709,7 +1709,7 @@ impl Parser {
                 t.line,
                 t.col,
                 format!(
-                    "{what} with a parameter is not supported in Zeno 0.12.0 — use a literal number"
+                    "{what} with a parameter is not supported in Zeno 0.13.0 — use a literal number"
                 ),
             )),
             _ => Err(ParseError::syntax(
@@ -1745,7 +1745,7 @@ impl Parser {
                 return Err(ParseError::unsupported(
                     t.line,
                     t.col,
-                    "INSERT ... SELECT is not supported in Zeno 0.12.0 — run the SELECT first, then INSERT the values",
+                    "INSERT ... SELECT is not supported in Zeno 0.13.0 — run the SELECT first, then INSERT the values",
                 ));
             }
         }
@@ -1843,7 +1843,7 @@ impl Parser {
                 t.line,
                 t.col,
                 format!(
-                    "only CREATE TABLE is supported in Zeno 0.12.0 (got CREATE '{}')",
+                    "only CREATE TABLE is supported in Zeno 0.13.0 (got CREATE '{}')",
                     t.text()
                 ),
             ));
@@ -1878,7 +1878,7 @@ impl Parser {
                         t.line,
                         t.col,
                         format!(
-                            "table-level constraint {} is not supported in Zeno 0.12.0 — \
+                            "table-level constraint {} is not supported in Zeno 0.13.0 — \
                              put PRIMARY KEY / UNIQUE on a single column instead",
                             t.word_upper()
                         ),

@@ -36,21 +36,31 @@
 // build mode) is printed next to the numbers, because a number
 // without its machine is not a measurement.
 //
-// Known costs baked into the numbers: one autocommit `put` is TWO
-// WAL fsyncs (write record + commit record — see `txn.rs`), so
-// the put numbers are fsync-bound on most disks, not CPU-bound.
-// A debug build is much slower than release — the output says
-// which one ran, and a debug run's numbers are not representative.
-// The "RAM bigger than dataset" question: this sandbox has ~6 GiB
-// of RAM, and a true >RAM dataset is not built here (generation
-// time, and compaction still materialises the merged map — a
-// pre-existing limit, see `docs/BENCHMARKS.md`). The large
-// section instead builds the biggest dataset that fits the run
-// comfortably and measures open memory against SSTable size —
-// the property that matters (open loads index + Bloom + cache,
-// not entries) does not depend on the dataset being bigger
-// than RAM, and the numbers show it.
+// V0.13 adds (full run): group commit on/off (single puts vs
+// `put_batch`, plus async mode for the fsync cost — labelled as
+// not durable per write), background flush on/off (the p99
+// stalls a sync flush causes), levelled vs tiered compaction on
+// identical workloads, streaming vs materialised compaction
+// (time + peak-RSS growth), and write amplification per policy.
+// `ZENO_BENCH_DIR` points the run at a real-disk directory so
+// fsync-bound numbers are real, not tmpfs numbers.
+//
+// Known costs baked into the numbers: one autocommit `put` is
+// ONE WAL fsync group (write + commit records in one
+// `append_batch` — V0.12 did two fsyncs, see `txn.rs`), so the
+// put numbers are still fsync-bound on most disks, not
+// CPU-bound. A debug build is much slower than release — the
+// output says which one ran, and a debug run's numbers are not
+// representative. The "RAM bigger than dataset" question: this
+// sandbox has ~6 GiB of RAM, and a true >RAM dataset is not
+// built here (generation time). V0.13's streaming compaction
+// holds one block per input table + the sparse index + the
+// Bloom filter, so a multi-GB compact no longer needs GBs of
+// RAM — the streaming section measures peak-RSS growth on a
+// 20 MB dataset to prove the bound, not the whole dataset.
+// The materialised merge is kept only for that comparison.
 
+use crate::config::{CompactionPolicy, EngineConfig, SyncMode};
 use crate::engine::Engine;
 use crate::sstable::{sstable_path, SsTable, WriteOptions};
 use crate::table::TableStore;
@@ -147,6 +157,22 @@ fn summarize(mut nanos: Vec<u64>) -> Latency {
 
 /// This process's resident memory in MiB, from /proc/self/status
 /// (Linux). `None` off Linux or when the file cannot be read.
+/// Peak RSS of this process in MiB (VmHWM, Linux). Unlike
+/// `rss_mib` it never goes down, so the growth across one
+/// operation is that operation's memory cost (minus what an
+/// earlier, bigger operation already peaked at).
+fn peak_rss_mib() -> Option<f64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<f64>()
+        .ok()
+        .map(|kib| kib / 1024.0)
+}
+
 fn rss_mib() -> Option<f64> {
     std::fs::read_to_string("/proc/self/status")
         .ok()?
@@ -449,19 +475,40 @@ pub fn run(rows_list: &[usize]) -> Result<(), String> {
 /// Like `run`, with `quick` selecting only the original
 /// row-count section (V0.12).
 pub fn run_with_options(rows_list: &[usize], quick: bool) -> Result<(), String> {
-    let dir: PathBuf = std::env::temp_dir().join(format!(
-        "zeno-bench-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    // V0.13: `ZENO_BENCH_DIR` points the whole run at a real
+    // disk directory instead of /tmp (a 512 MB tmpfs here, where
+    // fsync is nearly free and group-commit numbers would be
+    // meaningless). A pointed-at directory is KEPT after the run
+    // (it may hold the user's data); the temp dir is removed.
+    let bench_dir_env = std::env::var("ZENO_BENCH_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let keep_dir = bench_dir_env.is_some();
+    let dir: PathBuf = match bench_dir_env {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+            p
+        }
+        None => std::env::temp_dir().join(format!(
+            "zeno-bench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )),
+    };
     // M3: the guard owns the temp dir from here on — any return
     // below (Ok, Err, or panic unwind) removes it. It is dropped
     // explicitly at the end of the success path so the result can
-    // be reported honestly.
-    let bench_dir = BenchTempDir::new(dir.clone());
+    // be reported honestly. Only for the temp dir: a directory
+    // the user pointed at with ZENO_BENCH_DIR is never deleted.
+    let bench_dir = if keep_dir {
+        None
+    } else {
+        Some(BenchTempDir::new(dir.clone()))
+    };
     let mut engine = Engine::open(&dir).map_err(|e| format!("cannot open bench dir: {e}"))?;
     let mut tables = TableStore::open(&dir).map_err(|e| format!("cannot open tables: {e}"))?;
 
@@ -480,14 +527,21 @@ pub fn run_with_options(rows_list: &[usize], quick: bool) -> Result<(), String> 
             .map(|n| n.get())
             .unwrap_or(0)
     );
-    println!(
-        "  data dir: {} (fresh temp dir, removed after the run)",
-        dir.display()
-    );
+    if keep_dir {
+        println!(
+            "  data dir: {} (ZENO_BENCH_DIR — real disk, kept after the run)",
+            dir.display()
+        );
+    } else {
+        println!(
+            "  data dir: {} (fresh temp dir, removed after the run)",
+            dir.display()
+        );
+    }
     println!("  method  : warmup 100 puts + 100 gets, then {RUNS_PER_COUNT} measured runs per row count;");
     println!("            reported numbers are the median of the {RUNS_PER_COUNT} runs — a single sample");
     println!("            varies run to run, so one run's numbers are not a measurement.");
-    println!("            KV put = 1 autocommit write (2 WAL fsyncs); values ~60 bytes;");
+    println!("            KV put = 1 autocommit write (1 WAL fsync group: write + commit records in one append_batch — V0.12 did 2 fsyncs); values ~60 bytes;");
     println!("            table insert = 1 row (id, name, city); select = full scan, all rows.");
 
     for &n in rows_list {
@@ -532,7 +586,9 @@ pub fn run_with_options(rows_list: &[usize], quick: bool) -> Result<(), String> 
         drop(engine);
     }
     drop(bench_dir);
-    if dir.exists() {
+    if keep_dir {
+        println!("\nbench dir kept (ZENO_BENCH_DIR): {}", dir.display());
+    } else if dir.exists() {
         println!("\nwarning: could not remove bench dir {}", dir.display());
     } else {
         println!("\nbench dir removed: {}", dir.display());
@@ -697,6 +753,9 @@ fn extra_sections(engine: &mut Engine, dir: &Path) -> Result<(), String> {
     // a full scan each. This is what chose the default block size.
     block_size_comparison(dir)?;
 
+    // --- V0.13 sections (same engine, same temp dir) ---
+    v13_sections(dir)?;
+
     if let Some(rss) = rss_mib() {
         println!("\n  process RSS at section end: {rss:.1} MiB");
     }
@@ -710,6 +769,366 @@ fn extra_sections(engine: &mut Engine, dir: &Path) -> Result<(), String> {
         stats.block_cache.evictions,
         stats.block_cache.bytes
     );
+    Ok(())
+}
+
+/// V0.13 sections: group commit on/off, background flush
+/// on/off, levelled vs tiered, streaming vs materialised, and
+/// write amplification per policy. Each sub-section builds its
+/// own fresh sub-directory under `dir` so the workloads are
+/// identical and independent; the numbers are printed with
+/// their method, never bare.
+fn v13_sections(dir: &Path) -> Result<(), String> {
+    println!("\n  --- V0.13 sections (group commit, background flush, measured compaction) ---");
+    println!("  method  : same workload, same machine, back to back. Group commit: single puts (one fsync group each) vs `put_batch` in chunks of 1000 (one group per 64 records); async mode (window 0, no fsync per write — NOT durable per write) shows the fsync cost alone. Background flush: 5000 puts at memtable limit 64, flush in background vs flush on the write path. Policies: identical 3000-key workloads (1500 rewrites, 750 deletes). Streaming vs materialised: 20,000 keys x 1 KiB, peak-RSS (VmHWM) growth across the compact. Write amplification: isolated sub-dir per policy, dir bytes / logical bytes.");
+    group_commit_section(dir)?;
+    background_flush_section(dir)?;
+    policies_section(dir)?;
+    streaming_section(dir)?;
+    write_amp_policies_section(dir)?;
+    Ok(())
+}
+
+/// Group commit on/off: the same 5000 puts, three ways.
+/// Per-put latencies are timed one by one for the single-put
+/// runs; for `put_batch` each chunk's time is divided by the
+/// chunk size, giving the effective per-put latency.
+fn group_commit_section(dir: &Path) -> Result<(), String> {
+    let n = 5000usize;
+    println!("\n  group commit (n={n} puts, ~60-byte values, memtable limit 64, tmpfs unless ZENO_BENCH_DIR)");
+    // Single puts: one fsync group per put.
+    let sub = dir.join("gc-single");
+    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    let mut e =
+        Engine::open_with_config(&sub, EngineConfig::default()).map_err(|e| e.to_string())?;
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for i in 0..n {
+        let t = Instant::now();
+        e.put(&format!("gc:k{i:05}"), &bench_value_sized(i, 60))
+            .map_err(|e| format!("group-commit single put failed: {e}"))?;
+        lat.push(t.elapsed().as_nanos() as u64);
+    }
+    let total = start.elapsed();
+    let s = summarize(lat);
+    let groups = e.stats().group_commit_groups;
+    println!(
+        "    single puts   : {:>8.0} ops/s in {:.2}s  median {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs  ({} fsync groups)",
+        n as f64 / total.as_secs_f64(),
+        total.as_secs_f64(),
+        s.median_us,
+        s.p95_us,
+        s.p99_us,
+        groups
+    );
+    if e.get("gc:k00000").as_deref() != Some(bench_value_sized(0, 60).as_str()) {
+        return Err("group-commit single-put spot check failed".to_string());
+    }
+    drop(e);
+
+    // Batched puts: chunks of 1000, one fsync group per 64
+    // records inside each chunk.
+    let sub = dir.join("gc-batch");
+    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    let mut e =
+        Engine::open_with_config(&sub, EngineConfig::default()).map_err(|e| e.to_string())?;
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for chunk in (0..n).step_by(1000) {
+        let writes: Vec<(String, String)> = (chunk..(chunk + 1000).min(n))
+            .map(|i| (format!("gc:k{i:05}"), bench_value_sized(i, 60)))
+            .collect();
+        let t = Instant::now();
+        e.put_batch(&writes)
+            .map_err(|e| format!("group-commit batch put failed: {e}"))?;
+        let per_put = t.elapsed().as_nanos() as u64 / writes.len() as u64;
+        lat.extend(std::iter::repeat_n(per_put, writes.len()));
+    }
+    let total = start.elapsed();
+    let s = summarize(lat);
+    let groups = e.stats().group_commit_groups;
+    println!(
+        "    put_batch x1000: {:>8.0} ops/s in {:.2}s  median {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs  ({} fsync groups)",
+        n as f64 / total.as_secs_f64(),
+        total.as_secs_f64(),
+        s.median_us,
+        s.p95_us,
+        s.p99_us,
+        groups
+    );
+    if e.get("gc:k04999").as_deref() != Some(bench_value_sized(4999, 60).as_str()) {
+        return Err("group-commit batch spot check failed".to_string());
+    }
+    drop(e);
+
+    // Async, window 0: no fsync per write — the fsync cost
+    // alone. NOT durable per write; the number is a ceiling,
+    // not a mode to run a database in.
+    let sub = dir.join("gc-async");
+    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    let cfg = EngineConfig {
+        sync_mode: SyncMode::Async,
+        group_commit_window_ms: 0,
+        ..Default::default()
+    };
+    let mut e = Engine::open_with_config(&sub, cfg).map_err(|e| e.to_string())?;
+    let mut lat = Vec::with_capacity(n);
+    let start = Instant::now();
+    for i in 0..n {
+        let t = Instant::now();
+        e.put(&format!("gc:k{i:05}"), &bench_value_sized(i, 60))
+            .map_err(|e| format!("group-commit async put failed: {e}"))?;
+        lat.push(t.elapsed().as_nanos() as u64);
+    }
+    let total = start.elapsed();
+    let s = summarize(lat);
+    println!(
+        "    async (no fsync per write — NOT durable per write): {:>8.0} ops/s in {:.2}s  median {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs",
+        n as f64 / total.as_secs_f64(),
+        total.as_secs_f64(),
+        s.median_us,
+        s.p95_us,
+        s.p99_us
+    );
+    drop(e);
+    Ok(())
+}
+
+/// Background flush on/off: 5000 puts at memtable limit 64.
+/// With the flush on the write path (V0.12 behaviour) the put
+/// that fills the memtable pays the whole flush — the p99
+/// spike. In the background the write returns at once and the
+/// flush's cost shows up nowhere on the write path.
+fn background_flush_section(dir: &Path) -> Result<(), String> {
+    let n = 5000usize;
+    println!("\n  background flush (n={n} puts, memtable limit 64 — p99 is the flush-stall cost)");
+    for (label, background) in [
+        ("background flush (V0.13)", true),
+        ("sync flush on write path (V0.12)", false),
+    ] {
+        let sub = dir.join(if background { "bg-on" } else { "bg-off" });
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        let cfg = EngineConfig {
+            memtable_limit_entries: 64,
+            background_flush: background,
+            ..Default::default()
+        };
+        let mut e = Engine::open_with_config(&sub, cfg).map_err(|e| e.to_string())?;
+        let mut lat = Vec::with_capacity(n);
+        let start = Instant::now();
+        for i in 0..n {
+            let t = Instant::now();
+            e.put(&format!("bg:k{i:05}"), &bench_value_sized(i, 60))
+                .map_err(|e| format!("background-flush put failed: {e}"))?;
+            lat.push(t.elapsed().as_nanos() as u64);
+        }
+        let total = start.elapsed();
+        let s = summarize(lat);
+        // Settle before the spot check, so the check does not
+        // depend on a background flush having finished.
+        e.flush().map_err(|e| e.to_string())?;
+        println!(
+            "    {label:<34}: {:>8.0} ops/s in {:.2}s  median {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs  ({} background flushes)",
+            n as f64 / total.as_secs_f64(),
+            total.as_secs_f64(),
+            s.median_us,
+            s.p95_us,
+            s.p99_us,
+            e.stats().background_flushes
+        );
+        if e.get("bg:k04999").as_deref() != Some(bench_value_sized(4999, 60).as_str()) {
+            return Err("background-flush spot check failed".to_string());
+        }
+        drop(e);
+    }
+    Ok(())
+}
+
+/// Build the policy workload: 3000 keys, a levelled compact
+/// (so an L1 exists), then 1500 rewrites + 750 deletes and a
+/// flush (so an L0 exists on top of the L1). Returns the
+/// engine, ready for one compact under the chosen policy.
+fn build_policy_workload(dir: &Path) -> Result<Engine, String> {
+    let mut e = Engine::open(dir).map_err(|e| e.to_string())?;
+    for i in 0..3000 {
+        e.put(&format!("pol:k{i:05}"), &bench_value_sized(i, 100))
+            .map_err(|e| format!("policy setup put failed: {e}"))?;
+    }
+    e.flush().map_err(|e| e.to_string())?;
+    e.compact_with_policy(CompactionPolicy::Levelled)
+        .map_err(|e| format!("policy setup compact failed: {e}"))?;
+    for i in 0..1500 {
+        e.put(
+            &format!("pol:k{i:05}"),
+            &bench_value_sized(i + 100_000, 100),
+        )
+        .map_err(|e| format!("policy rewrite failed: {e}"))?;
+    }
+    for i in (0..3000).step_by(4) {
+        e.delete(&format!("pol:k{i:05}"))
+            .map_err(|e| format!("policy delete failed: {e}"))?;
+    }
+    e.flush().map_err(|e| e.to_string())?;
+    Ok(e)
+}
+
+/// Levelled vs tiered on the identical workload: compact
+/// time, SSTables left, disk bytes, and sampled get latency
+/// (500 random gets — the read-amplification proxy: more
+/// tables to check means slower gets).
+fn policies_section(dir: &Path) -> Result<(), String> {
+    println!("\n  levelled vs tiered (identical workload: 3000 keys, 1500 rewrites, 750 deletes, L1 + L0)");
+    let mut results = Vec::new();
+    for policy in [CompactionPolicy::Levelled, CompactionPolicy::Tiered] {
+        let label = match policy {
+            CompactionPolicy::Levelled => "levelled",
+            CompactionPolicy::Tiered => "tiered",
+        };
+        let sub = dir.join(format!("pol-{label}"));
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        let mut e = build_policy_workload(&sub)?;
+        let bytes_before = dir_bytes(&sub);
+        let start = Instant::now();
+        let remaining = e
+            .compact_with_policy(policy)
+            .map_err(|e| format!("{label} compact failed: {e}"))?;
+        let compact_total = start.elapsed();
+        let bytes_after = dir_bytes(&sub);
+        // Sampled reads after the compact.
+        let order = shuffled_indices(3000, 0x901);
+        let mut lat = Vec::with_capacity(500);
+        for &i in order.iter().take(500) {
+            let key = format!("pol:k{i:05}");
+            let t = Instant::now();
+            let got = e.get(&key);
+            lat.push(t.elapsed().as_nanos() as u64);
+            let want = if i % 4 == 0 {
+                None
+            } else if i < 1500 {
+                Some(bench_value_sized(i + 100_000, 100))
+            } else {
+                Some(bench_value_sized(i, 100))
+            };
+            if got != want {
+                return Err(format!("{label} compact read mismatch for {key}"));
+            }
+        }
+        let get = summarize(lat);
+        println!(
+            "    {label:<9}: compact {:.2}s, {} SSTable(s) remain, dir {} -> {} bytes; sampled get (500 random): median {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs",
+            compact_total.as_secs_f64(),
+            remaining,
+            bytes_before,
+            bytes_after,
+            get.median_us,
+            get.p95_us,
+            get.p99_us
+        );
+        results.push((label, remaining, bytes_after));
+        drop(e);
+    }
+    let (l_label, l_tables, l_bytes) = results[0];
+    let (t_label, t_tables, t_bytes) = results[1];
+    println!(
+        "    summary: {l_label} leaves {l_tables} table(s) and {l_bytes} bytes; {t_label} leaves {t_tables} table(s) and {t_bytes} bytes — tiered rewrites less (L1 untouched) but keeps more tables and more disk."
+    );
+    Ok(())
+}
+
+/// Streaming vs materialised compaction on 20,000 keys x 1 KiB
+/// (~20 MB logical): compact time and peak-RSS growth. The
+/// streaming compact runs FIRST so its growth is measured
+/// against a clean peak; the materialised one runs second, and
+/// its growth is measured against the streaming peak.
+fn streaming_section(dir: &Path) -> Result<(), String> {
+    let n = 20_000usize;
+    let value_bytes = 1024usize;
+    println!(
+        "\n  streaming vs materialised compact (n={n} keys x {value_bytes} bytes, ~{} MB logical)",
+        n * value_bytes / 1_000_000
+    );
+    let mut growths = Vec::new();
+    for (label, streaming) in [("streaming (V0.13)", true), ("materialised (V0.12)", false)] {
+        let sub = dir.join(if streaming { "stream" } else { "materialised" });
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        let mut e = Engine::open(&sub).map_err(|e| e.to_string())?;
+        for chunk in (0..n).step_by(1000) {
+            let writes: Vec<(String, String)> = (chunk..(chunk + 1000).min(n))
+                .map(|i| (format!("st:k{i:05}"), bench_value_sized(i, value_bytes)))
+                .collect();
+            e.put_batch(&writes)
+                .map_err(|e| format!("streaming setup put failed: {e}"))?;
+        }
+        e.flush().map_err(|e| e.to_string())?;
+        let hwm_before = peak_rss_mib();
+        let start = Instant::now();
+        let remaining = if streaming {
+            e.compact()
+                .map_err(|e| format!("streaming compact failed: {e}"))?
+        } else {
+            e.compact_materialised(CompactionPolicy::Levelled)
+                .map_err(|e| format!("materialised compact failed: {e}"))?
+        };
+        let compact_total = start.elapsed();
+        let hwm_after = peak_rss_mib();
+        let growth = match (hwm_before, hwm_after) {
+            (Some(b), Some(a)) => a - b,
+            _ => 0.0,
+        };
+        growths.push(growth);
+        println!(
+            "    {label:<22}: compact {:.2}s, {} SSTable(s) remain, peak RSS {:.1} -> {:.1} MiB (growth {:.1} MiB)",
+            compact_total.as_secs_f64(),
+            remaining,
+            hwm_before.unwrap_or(0.0),
+            hwm_after.unwrap_or(0.0),
+            growth
+        );
+        if e.get("st:k10000").as_deref() != Some(bench_value_sized(10_000, value_bytes).as_str()) {
+            return Err(format!("{label} compact spot check failed"));
+        }
+        drop(e);
+    }
+    println!(
+        "    summary: streaming grew peak RSS by {:.1} MiB, materialised by {:.1} MiB, for the same ~{} MB dataset.",
+        growths[0],
+        growths[1],
+        n * value_bytes / 1_000_000
+    );
+    Ok(())
+}
+
+/// Write amplification per policy, in isolation (same method
+/// as the V0.12 section: fresh sub-dir, 20,000 x 1 KiB, flush,
+/// compact, dir bytes / logical bytes).
+fn write_amp_policies_section(dir: &Path) -> Result<(), String> {
+    let n = 20_000usize;
+    let value_bytes = 1024usize;
+    let logical_bytes = (n as u64) * (format!("big:k{:05}", 0).len() as u64 + value_bytes as u64);
+    println!("\n  write amplification per policy (isolated, n={n} keys x {value_bytes} bytes, logical {logical_bytes} bytes)");
+    for policy in [CompactionPolicy::Levelled, CompactionPolicy::Tiered] {
+        let label = match policy {
+            CompactionPolicy::Levelled => "levelled",
+            CompactionPolicy::Tiered => "tiered",
+        };
+        let sub = dir.join(format!("wa-{label}"));
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        {
+            let mut e = Engine::open(&sub).map_err(|e| e.to_string())?;
+            for i in 0..n {
+                e.put(&format!("big:k{i:05}"), &bench_value_sized(i, value_bytes))
+                    .map_err(|e| format!("write-amp {label} put failed: {e}"))?;
+            }
+            e.flush().map_err(|e| e.to_string())?;
+            e.compact_with_policy(policy)
+                .map_err(|e| format!("write-amp {label} compact failed: {e}"))?;
+        }
+        let wa_dir_bytes = dir_bytes(&sub);
+        println!(
+            "    {label:<9}: dir {wa_dir_bytes} bytes / logical {logical_bytes} bytes = {:.2}x",
+            wa_dir_bytes as f64 / logical_bytes as f64
+        );
+    }
     Ok(())
 }
 
@@ -991,10 +1410,20 @@ mod tests {
         );
     }
 
+    // V0.13: the two tests below both create/remove
+    // `zeno-bench-<pid>-*` temp dirs in the SAME process, so
+    // running them in parallel (the default) makes the
+    // error-path test's before/after directory count race with
+    // the quick test's dir. The mutex serialises them; it is a
+    // test-only fix for a pre-existing flake, not a behaviour
+    // change (the guard itself was already correct).
+    static BENCH_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn run_quick_reports_numbers() {
         // `--quick` (V0.12): the basic row-count section runs
         // and succeeds on its own, without the extra sections.
+        let _guard = BENCH_TEST_MUTEX.lock().unwrap();
         assert!(run_with_options(&[100], true).is_ok());
     }
 
@@ -1064,6 +1493,7 @@ mod tests {
         // name carries this process's pid, so other test processes
         // running a bench at the same time cannot confuse the
         // check.
+        let _guard = BENCH_TEST_MUTEX.lock().unwrap();
         let pid = std::process::id();
         let prefix = format!("zeno-bench-{pid}-");
         let own_dirs = || -> Vec<String> {

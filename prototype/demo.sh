@@ -63,6 +63,19 @@
 #      the server, append a torn line to wal.log, restart, and
 #      show every committed row is back (the uncommitted one
 #      is not).
+#  19. GROUP COMMIT + BACKGROUND FLUSH + MEASURED COMPACTION
+#      (V0.13) — `stats` shows one WAL fsync group per put
+#      (V0.12 did two) and background flushes at a small
+#      memtable limit; a full `zeno bench` prints the V0.13
+#      sections (group commit on/off, background flush on/off
+#      p99, levelled vs tiered, streaming vs materialised
+#      compact with peak-RSS growth, write amplification per
+#      policy); a 20,000-key x 1 KiB compact is timed with its
+#      peak RSS sampled live (streaming merge: one block at a
+#      time, not the whole dataset in memory); and the tombstone
+#      rule is shown live — tiered compact keeps the delete
+#      marker (L1 untouched), levelled compact drops it, and a
+#      restart proves the deleted key stays gone.
 #
 # No fake numbers: everything printed below is real output of the binary.
 set -euo pipefail
@@ -1415,7 +1428,7 @@ rm -rf ./demo-data-v10
 #  18. DISK-BACKED SSTABLES + BASELINE BENCHMARK (V0.12) —
 #      build one 20,000-key x 1 KiB V3 SSTable directly (the
 #      normal put path would take minutes on this disk — each
-#      autocommit put costs 2 WAL fsyncs), show `stats`:
+#      autocommit put costs a WAL fsync), show `stats`:
 #      SSTable memory (index + Bloom + cache) vs disk, time a
 #      fresh-process read, kill -9 the server and restart it on
 #      the same dir (reads still correct), then print the quick
@@ -1495,6 +1508,73 @@ echo "-- baseline benchmark (quick run; full numbers in docs/BENCHMARKS.md):"
 $ZENO bench --rows 100 --quick
 rm -rf ./demo-data-v12 ./demo-v12-server.log ./demo-v12-server2.log
 echo "V0.12 disk-backed SSTable demo done"
+
+say "19. GROUP COMMIT + BACKGROUND FLUSH + MEASURED COMPACTION (V0.13)"
+echo "(one WAL fsync group per put now — V0.12 did two fsyncs;"
+echo " flushes run in the background at the memtable limit, so"
+echo " the write path does not pay the flush; compaction is"
+echo " streaming and levelled by default — measured, not guessed.)"
+rm -rf ./demo-data-v13
+echo "-- 12 puts at memtable limit 4 (ZENO_MEMTABLE_LIMIT=4):"
+for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+  ZENO_MEMTABLE_LIMIT=4 $ZENO --data ./demo-data-v13 put "k$i" "v$i" >/dev/null
+done
+echo "-- stats: 12 puts = 12 fsync groups (not 24), background flushes happened:"
+ZENO_MEMTABLE_LIMIT=4 $ZENO --data ./demo-data-v13 stats | grep -E "config|memtable entries|SSTables|background flushes|group commit"
+echo "-- the same 12 keys read back after the background flushes:"
+$ZENO --data ./demo-data-v13 get k01
+$ZENO --data ./demo-data-v13 get k12
+echo "-- full bench: V0.13 sections (group commit on/off, background flush"
+echo "   on/off p99, levelled vs tiered, streaming vs materialised compact"
+echo "   with peak-RSS growth, write amplification per policy):"
+$ZENO bench --rows 100
+echo "-- big-dataset compact with live peak-RSS sampling (20,000 keys x 1 KiB,"
+echo "   streaming merge — one block at a time, not the whole dataset in memory):"
+rm -rf ./demo-data-v13-big
+./target/release/examples/gen_big_sstable ./demo-data-v13-big 20000 1024
+python3 - "$ZENO" ./demo-data-v13-big <<'PYEOF'
+import subprocess, sys, time
+p = subprocess.Popen([sys.argv[1], "--data", sys.argv[2], "compact"])
+peak = 0
+while p.poll() is None:
+    try:
+        with open(f"/proc/{p.pid}/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    peak = max(peak, int(line.split()[1]))
+    except FileNotFoundError:
+        break
+    time.sleep(0.02)
+rc = p.wait()
+print(f"compact exit {rc}; peak RSS during compact: {peak / 1024:.1f} MiB (dataset ~20 MB on disk)")
+PYEOF
+$ZENO --data ./demo-data-v13-big get big:k010000 | cut -c1-40
+echo "-- tombstone rule: tiered keeps the delete marker, levelled drops it:"
+rm -rf ./demo-data-v13-tomb
+$ZENO --data ./demo-data-v13-tomb put keep yes >/dev/null
+$ZENO --data ./demo-data-v13-tomb put gone old >/dev/null
+$ZENO --data ./demo-data-v13-tomb put other here >/dev/null
+$ZENO --data ./demo-data-v13-tomb flush >/dev/null
+$ZENO --data ./demo-data-v13-tomb compact >/dev/null
+echo "   after levelled compact (L1 exists):"
+$ZENO --data ./demo-data-v13-tomb stats | grep -E "SSTables|background"
+$ZENO --data ./demo-data-v13-tomb put fresh new >/dev/null
+$ZENO --data ./demo-data-v13-tomb del gone >/dev/null
+$ZENO --data ./demo-data-v13-tomb flush >/dev/null
+echo "   after delete + flush (L0 on top of L1):"
+$ZENO --data ./demo-data-v13-tomb stats | grep -E "SSTables"
+$ZENO --data ./demo-data-v13-tomb compact --policy tiered >/dev/null
+echo "   after TIERED compact (L1 untouched, tombstone kept — 2 SSTables):"
+$ZENO --data ./demo-data-v13-tomb stats | grep -E "SSTables"
+$ZENO --data ./demo-data-v13-tomb get gone || echo "   (gone is still gone)"
+$ZENO --data ./demo-data-v13-tomb compact >/dev/null
+echo "   after LEVELLED compact (everything merged, tombstone dropped — 1 SSTable):"
+$ZENO --data ./demo-data-v13-tomb stats | grep -E "SSTables"
+echo "   restart (fresh process) — the deleted key must stay gone:"
+$ZENO --data ./demo-data-v13-tomb get gone || echo "   (gone is still gone after restart — correct)"
+$ZENO --data ./demo-data-v13-tomb get keep
+rm -rf ./demo-data-v13 ./demo-data-v13-big ./demo-data-v13-tomb
+echo "V0.13 group commit + background flush + measured compaction demo done"
 
 echo
 echo "PostgreSQL demo done. Try it yourself with psql (on a machine that has it):"

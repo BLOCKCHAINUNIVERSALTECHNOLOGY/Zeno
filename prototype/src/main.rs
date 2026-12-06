@@ -30,13 +30,17 @@ use zeno::doc;
 use zeno::engine::Engine;
 use zeno::table::TableStore;
 
-const VERSION: &str = "0.12.0";
+const VERSION: &str = "0.13.0";
 
 fn usage() -> String {
     format!(
-        "Zeno {VERSION} — One Engine, All Data (V0.12 prototype)\n\
+        "Zeno {VERSION} — One Engine, All Data (V0.13 prototype)\n\
         \n\
         Usage: zeno [--data <dir>] <command> [args]   (default data dir: ./zeno-data)\n\
+        \x20                         [--block-cache-mb <n>] [--memtable-mb <n>]   global flags: block cache in MiB\n\
+        \x20                         (default 32, also ZENO_BLOCK_CACHE_MB); memtable byte limit\n\
+        \x20                         in MiB (0 = no byte limit, also ZENO_MEMTABLE_MB; the entry\n\
+        \x20                         limit is ZENO_MEMTABLE_LIMIT, default 64)\n\
         \n\
         Key-Value:\n\
         \x20 put <key> <value>        store a value\n\
@@ -57,7 +61,10 @@ fn usage() -> String {
         \n\
         Maintenance:\n\
         \x20 flush                    force memtable flush to an SSTable\n\
-        \x20 compact                  merge SSTables, drop old versions + tombstones\n\
+        \x20 compact [--policy levelled|tiered]\n\
+        \x20                         merge SSTables, drop old versions + tombstones\n\
+        \x20                         (default policy: levelled; --policy tiered merges\n\
+        \x20                         only the L0 tables and keeps the L1 — see README)\n\
         \x20 vacuum                   online vacuum: prune old row versions + the\n\
         \x20                          committed-transaction set (safe while a server\n\
         \x20                          runs — use the VACUUM SQL statement there)\n\
@@ -104,7 +111,13 @@ fn usage() -> String {
         \x20                          concurrent clients, full scans, the 4 KiB\n\
         \x20                          vs 64 KiB block-size comparison, recovery\n\
         \x20                          (reopen) time and compaction time, plus\n\
-        \x20                          memory, disk use and write amplification.\n\
+        \x20                          memory, disk use and write amplification.
+        \x20                         The full run also measures V0.13: group commit\n\
+        \x20                         on/off, background flush on/off, levelled vs\n\
+        \x20                         tiered compaction, streaming vs materialised\n\
+        \x20                         compaction, and write amplification per policy.\n\
+        \x20                         Set ZENO_BENCH_DIR to run on a real-disk\n\
+        \x20                         directory (kept afterwards) instead of /tmp.\n\
         \x20                          Numbers are for this machine only; see README.\n\
         \x20                          LOCAL PROTOTYPE ONLY: with no users\n\
         \x20                          configured any local client may connect, no\n\
@@ -142,6 +155,7 @@ fn main() -> ExitCode {
     let mut max_connections: usize = zeno::pgwire::DEFAULT_MAX_CONNECTIONS;
     let mut vacuum_interval_secs: Option<u64> = Some(zeno::pgwire::DEFAULT_VACUUM_INTERVAL_SECS);
     let mut block_cache_mb: Option<usize> = None;
+    let mut memtable_mb: Option<usize> = None;
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -202,6 +216,24 @@ fn main() -> ExitCode {
                 }
             }
             i += 2;
+        } else if argv[i] == "--memtable-mb" && i + 1 < argv.len() {
+            // V0.13: the memtable BYTE limit in MiB (0 = no byte
+            // limit — the entry limit still applies). Like
+            // --block-cache-mb it is applied through the
+            // environment, so it reaches every engine open below
+            // (one-shot, serve, bench) — the flag takes precedence
+            // over a value already in the environment.
+            match argv[i + 1].parse::<usize>() {
+                Ok(n) if n <= 1024 => memtable_mb = Some(n),
+                _ => {
+                    eprintln!(
+                        "error: --memtable-mb needs a number 0-1024, got '{}'",
+                        argv[i + 1]
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
         } else {
             args.push(argv[i].clone());
             i += 1;
@@ -211,6 +243,13 @@ fn main() -> ExitCode {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!("{}", usage());
         return ExitCode::SUCCESS;
+    }
+
+    // V0.13: apply --memtable-mb through the environment before
+    // any engine is opened (same pattern as --block-cache-mb in
+    // `run()` — the env var is what `Engine::open` reads).
+    if let Some(mb) = memtable_mb {
+        std::env::set_var("ZENO_MEMTABLE_MB", mb.to_string());
     }
 
     // M1 (V0.8 review): `--version` used to fall through to
@@ -345,8 +384,38 @@ fn run(
             println!("OK  memtable flushed to SSTable");
         }
         "compact" => {
-            let count = engine.compact().map_err(|e| e.to_string())?;
-            println!("OK  compacted — {count} SSTable(s) remain");
+            // V0.13: `compact [--policy levelled|tiered]` — the
+            // default is the engine's configured policy
+            // (ZENO_COMPACTION_POLICY, default levelled).
+            let mut policy = engine.config().compaction_policy;
+            let mut j = 1;
+            while j < args.len() {
+                if args[j] == "--policy" && j + 1 < args.len() {
+                    policy = match args[j + 1].as_str() {
+                        "levelled" => zeno::config::CompactionPolicy::Levelled,
+                        "tiered" => zeno::config::CompactionPolicy::Tiered,
+                        other => {
+                            return Err(format!(
+                                "unknown compaction policy '{other}' — use levelled or tiered"
+                            ))
+                        }
+                    };
+                    j += 2;
+                } else {
+                    return Err(format!(
+                        "unknown compact argument '{}' — usage: compact [--policy levelled|tiered]",
+                        args[j]
+                    ));
+                }
+            }
+            let policy_name = match policy {
+                zeno::config::CompactionPolicy::Levelled => "levelled",
+                zeno::config::CompactionPolicy::Tiered => "tiered",
+            };
+            let count = engine
+                .compact_with_policy(policy)
+                .map_err(|e| e.to_string())?;
+            println!("OK  compacted ({policy_name}) — {count} SSTable(s) remain");
         }
         "vacuum" => {
             let report = engine.vacuum().map_err(|e| e.to_string())?;
@@ -381,10 +450,31 @@ fn run(
         "stats" => {
             let s = engine.stats();
             println!("Zeno {VERSION} stats");
-            println!("  memtable entries : {}", s.memtable_entries);
+            println!("  config           : {}", s.config);
             println!(
-                "  SSTables         : {} ({} entries)",
-                s.sstable_count, s.sstable_entries
+                "  memtable entries : {} ({} bytes, approx.)",
+                s.memtable_entries, s.memtable_bytes
+            );
+            println!(
+                "  SSTables         : {} ({} entries), L1: {}",
+                s.sstable_count,
+                s.sstable_entries,
+                match s.level1_sstable {
+                    Some(id) => format!("sst-{id:06}"),
+                    None => "(none)".to_string(),
+                }
+            );
+            println!(
+                "  background flushes: {} completed, {} in flight",
+                s.background_flushes, s.pending_flushes
+            );
+            println!(
+                "  group commit groups (WAL fsync groups): {}",
+                s.group_commit_groups
+            );
+            println!(
+                "  wal rotated corrupt lines (this open): {}",
+                s.wal_rotated_corrupt_lines
             );
             println!("  puts             : {}", s.puts);
             println!("  gets             : {}", s.gets);

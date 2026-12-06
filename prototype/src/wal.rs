@@ -180,6 +180,13 @@ pub struct WalReplay {
 pub struct Wal {
     path: PathBuf,
     file: File,
+    /// V0.13: when false, `append` / `append_batch` write but do
+    /// NOT fsync — the async sync mode (`ZENO_SYNC_MODE=async`).
+    /// The caller must fsync (`sync()`) before the data can be
+    /// called durable; the engine does that on flush/shutdown
+    /// and, when a window is configured, from a background
+    /// thread (see `Engine`). Default (and `open()`) is true.
+    sync_on_append: bool,
 }
 
 impl Wal {
@@ -194,7 +201,20 @@ impl Wal {
     /// once, at creation (every later append only fsyncs the
     /// file, as before); an error propagates instead of being
     /// discarded.
+    /// Open (creating if needed) the WAL at `path`, in sync mode
+    /// (every append fsyncs — the safe default).
     pub fn open(path: &Path) -> std::io::Result<Self> {
+        Self::open_with_mode(path, true)
+    }
+
+    /// Open the WAL at `path`, choosing whether appends fsync.
+    /// `sync = false` is the V0.13 async mode: appends only
+    /// reach the OS page cache, and the caller must call
+    /// `sync()` (or rely on the engine's background syncer)
+    /// before treating the data as durable. The directory-sync
+    /// on creation still happens either way (the pathname
+    /// itself must be durable — V0.11 finding 2).
+    pub fn open_with_mode(path: &Path, sync: bool) -> std::io::Result<Self> {
         let existed = path.exists();
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         if !existed {
@@ -205,16 +225,85 @@ impl Wal {
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            sync_on_append: sync,
         })
     }
 
+    /// Is this WAL fsyncing on every append (sync mode)?
+    pub fn syncs_on_append(&self) -> bool {
+        self.sync_on_append
+    }
+
+    /// fsync the WAL file now. In async mode this is the point
+    /// where previously-acked writes become durable; in sync
+    /// mode it is a no-op in effect (every append already
+    /// synced). Errors propagate — a failed fsync is never
+    /// silently treated as durable.
+    pub fn sync(&mut self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+
+    /// A second handle to the same WAL file, for the async
+    /// background syncer thread (V0.13): `sync_all` on the
+    /// clone syncs the same file. The clone is independent of
+    /// this `Wal`'s append position.
+    pub fn try_clone_file(&self) -> std::io::Result<File> {
+        self.file.try_clone()
+    }
+
+    /// Close the file handle without deleting the file (V0.13
+    /// WAL rotation: the background flush renames the WAL file
+    /// after closing it, then opens a fresh one at the same
+    /// path). After this call the `Wal` must not be appended
+    /// to — the engine replaces it with a fresh `open()` right
+    /// away. Implemented by swapping in `/dev/null`: there is
+    /// no "empty File" in std, and closing-then-reopening the
+    /// same path would race the rename.
+    pub fn close(&mut self) -> std::io::Result<()> {
+        let null = File::open("/dev/null")?;
+        let old = std::mem::replace(&mut self.file, null);
+        drop(old);
+        Ok(())
+    }
+
     /// Append one record and fsync, so the write is durable before the
-    /// caller applies it to the memtable.
+    /// caller applies it to the memtable. In async mode the fsync
+    /// is skipped (see `open_with_mode`) — the caller must not
+    /// treat the write as durable until a later `sync()`.
     pub fn append(&mut self, record: &WalRecord) -> std::io::Result<()> {
         let line = serde_json::to_string(record)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         writeln!(self.file, "{line}")?;
-        self.file.sync_all()?;
+        if self.sync_on_append {
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Group commit (V0.13): append a whole GROUP of records and
+    /// fsync ONCE for the group, instead of once per record.
+    /// The caller acks a write only after this call returns —
+    /// which is after the group's single fsync — so every write
+    /// in the group is durable at ack time, and a failed fsync
+    /// fails the WHOLE group: no write in it is acked, and the
+    /// caller must treat all of them as not durable. An empty
+    /// group is a no-op (no write, no fsync). In async mode the
+    /// single fsync is skipped too (same rule as `append`).
+    pub fn append_batch(&mut self, records: &[WalRecord]) -> std::io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut buf = String::new();
+        for record in records {
+            let line = serde_json::to_string(record)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        self.file.write_all(buf.as_bytes())?;
+        if self.sync_on_append {
+            self.file.sync_all()?;
+        }
         Ok(())
     }
 
@@ -254,6 +343,24 @@ impl Wal {
     /// skipped — see `replay_reported` for the count).
     pub fn replay(path: &Path) -> Vec<WalRecord> {
         Self::replay_reported(path).records
+    }
+
+    /// Replay several WAL files in the given order (V0.13 WAL
+    /// rotation: the rotated generations `wal-000001.log` … in
+    /// generation order, then the live `wal.log`). Records come
+    /// back concatenated in file order; corrupt lines are
+    /// summed, with each file's line numbers appended in order.
+    /// A missing file contributes nothing (a generation may
+    /// already have been deleted by a committed flush).
+    pub fn replay_many(paths: &[PathBuf]) -> WalReplay {
+        let mut out = WalReplay::default();
+        for path in paths {
+            let one = Self::replay_reported(path);
+            out.records.extend(one.records);
+            out.corrupt_lines += one.corrupt_lines;
+            out.corrupt_line_numbers.extend(one.corrupt_line_numbers);
+        }
+        out
     }
 
     /// Delete the WAL file (called after a memtable flush, when every
@@ -310,6 +417,52 @@ mod tests {
         assert_eq!(records[0], WalRecord::put("k1", "v1"));
         assert_eq!(records[2], WalRecord::del("k1"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_batch_writes_all_records_with_one_call() {
+        // V0.13 group commit: one batch, one fsync — every record
+        // in it must replay, in order, and an empty batch must
+        // not touch the file at all.
+        let path = tmp_path("batch");
+        {
+            let mut wal = Wal::open(&path).unwrap();
+            wal.append_batch(&[]).unwrap();
+            wal.append_batch(&[
+                WalRecord::put("k1", "v1"),
+                WalRecord::put("k2", "v2"),
+                WalRecord::del("k1"),
+            ])
+            .unwrap();
+        }
+        let records = Wal::replay(&path);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0], WalRecord::put("k1", "v1"));
+        assert_eq!(records[2], WalRecord::del("k1"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replay_many_reads_generations_in_order() {
+        // V0.13 WAL rotation: generations replay oldest first.
+        let p1 = tmp_path("gen1");
+        let p2 = tmp_path("gen2");
+        {
+            let mut w1 = Wal::open(&p1).unwrap();
+            w1.append(&WalRecord::put("a", "1")).unwrap();
+            let mut w2 = Wal::open(&p2).unwrap();
+            w2.append(&WalRecord::put("b", "2")).unwrap();
+        }
+        let replayed = Wal::replay_many(&[p1.clone(), p2.clone()]);
+        assert_eq!(replayed.records.len(), 2);
+        assert_eq!(replayed.records[0].key, "a");
+        assert_eq!(replayed.records[1].key, "b");
+        // A missing generation contributes nothing.
+        let missing = p2.with_extension("gone");
+        let replayed = Wal::replay_many(&[p1.clone(), missing]);
+        assert_eq!(replayed.records.len(), 1);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
     }
 
     #[test]

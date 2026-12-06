@@ -27,11 +27,12 @@
 // - No 2PC, DDL-in-transaction, or SERIALIZABLE. Savepoints exist
 //   since V0.7 (see `txn_savepoint` below).
 
+use crate::config::{CompactionPolicy, EngineConfig, SyncMode};
 use crate::lock::DirLock;
 use crate::memtable::MemTable;
 use crate::sstable::{
-    parse_sstable_id, read_manifest, sstable_path, sync_dir, write_manifest, BlockCache,
-    BlockCacheStats, SsTable, WriteOptions, DEFAULT_BLOCK_CACHE_MB,
+    parse_sstable_id, read_manifest_full, sstable_path, sync_dir, write_manifest_with_level,
+    BlockCache, BlockCacheStats, SsTable, StreamEntry, WriteOptions, DEFAULT_BLOCK_CACHE_MB,
 };
 use crate::txn::{
     decode_chain_limited, dedupe_chain, encode_chain, is_version_visible, looks_like_envelope,
@@ -39,10 +40,12 @@ use crate::txn::{
 };
 use crate::wal::{Wal, WalRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Cumulative counters, persisted in `meta.json` so `stats` reports
 /// lifetime totals, not just this process's counts. Saved when the
@@ -91,10 +94,111 @@ struct EngineMeta {
     /// keeps old `meta.json` files readable.
     #[serde(default)]
     vacuums: u64,
+    /// Cumulative background flushes completed (V0.13).
+    #[serde(default)]
+    background_flushes: u64,
+    /// Cumulative WAL groups appended (V0.13 group commit): one
+    /// per `append_batch` call. In sync mode each group is ONE
+    /// fsync; in async mode the groups are fsynced later by the
+    /// background syncer / flush / shutdown. A single `put` is
+    /// one group; a `put_batch` of N writes is
+    /// ceil((N + 1) / group_commit_max) groups.
+    #[serde(default)]
+    group_commit_groups: u64,
+}
+
+/// One background flush in flight (V0.13): the SSTable id it
+/// will write, its WAL generation file, and the channel the
+/// writer thread reports on. The thread writes the SSTable file;
+/// the engine commits it (manifest + live set + WAL-generation
+/// delete) when the report arrives — the commit itself still
+/// happens on the engine, under the engine lock, so the manifest
+/// protocol is unchanged.
+///
+/// The flush's immutable memtable is NOT stored here: it lives
+/// in `Engine::immutable_memtables`, bound to this flush by the
+/// SAME id (`ImmutableMemtable.id == PendingFlush.id`). The
+/// binding is by id, never by position — the old code popped
+/// the FRONT immutable on any flush's success, so a second
+/// flush's success dropped the FIRST (still failed)
+/// flush's memtable (B2). `commit_pending_flush` removes only
+/// the immutable whose id matches the flush it commits, and
+/// only after that flush's SSTable is durably committed.
+struct PendingFlush {
+    id: u64,
+    wal_gen_path: PathBuf,
+    rx: Receiver<std::io::Result<()>>,
+    #[allow(dead_code)]
+    handle: JoinHandle<()>,
+}
+
+/// One memtable swapped out for a background flush (V0.13),
+/// bound to its flush by id (see `PendingFlush`): `id` is the
+/// SSTable id the flush will write (and the id of the matching
+/// `PendingFlush` / `FailedFlush`). It stays READABLE until its
+/// flush commits — and, if the flush fails, it stays readable
+/// until the flush is RETRIED successfully (see
+/// `retry_failed_flushes`): the data is still only in the WAL
+/// generation + this memtable, and dropping it early would make
+/// committed data invisible in-process and, worse, would let a
+/// later compaction drop the tombstone that hides it (B1).
+struct ImmutableMemtable {
+    id: u64,
+    memtable: MemTable,
+}
+
+/// A background flush that FAILED (V0.13 review, B1/B2): its
+/// writer thread errored, its SSTable could not be opened, or
+/// its manifest commit failed. The immutable memtable and the
+/// WAL generation are BOTH kept (see `ImmutableMemtable`).
+/// The flush is retried — synchronously, in FIFO order — by
+/// the next `flush()` (which `compact()`, `vacuum()` and
+/// shutdown all call first): `retry_failed_flushes` rewrites
+/// the SSTable from the immutable memtable, commits it, and
+/// only then drops the immutable and deletes the generation.
+/// Until that retry succeeds, `flush()` / `compact()` /
+/// `vacuum()` return an error instead of clearing the live WAL
+/// or dropping any tombstone — a delete recorded after the
+/// failure can never be lost to a compaction that merges only
+/// the newer layers. A failed flush is NEVER silently
+/// forgotten: it sits in this queue, visible in
+/// `failed_flush_count()`, until it is retried or the process
+/// ends (in which case the next open replays its WAL
+/// generation).
+struct FailedFlush {
+    id: u64,
+    wal_gen_path: PathBuf,
 }
 
 fn default_next_txn_id() -> u64 {
     1
+}
+
+/// Spawn the async-mode background WAL syncer (V0.13): a thread
+/// that fsyncs `file` every `window_ms`, with a final fsync when
+/// told to stop (or when its stop channel disconnects). The
+/// file must be a clone of the CURRENT live WAL file — a clone
+/// taken before a WAL rotation points at the OLD generation,
+/// and fsyncing it does nothing for the live WAL (M1, V0.13
+/// review). Every place that replaces the live WAL file
+/// (background-flush rotation, `flush()`'s clear + reopen)
+/// therefore calls `Engine::refresh_async_syncer`, which stops
+/// this thread and spawns a fresh one from the new file.
+fn spawn_async_syncer(sync_file: std::fs::File, window_ms: u64) -> (Sender<()>, JoinHandle<()>) {
+    let (stop_tx, stop_rx) = channel::<()>();
+    let window = std::time::Duration::from_millis(window_ms);
+    let handle = std::thread::spawn(move || loop {
+        match stop_rx.recv_timeout(window) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = sync_file.sync_all();
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = sync_file.sync_all();
+            }
+        }
+    });
+    (stop_tx, handle)
 }
 
 pub struct Engine {
@@ -152,6 +256,16 @@ pub struct Engine {
     /// the commit-flush-failure fix — see `set_flush_failure`).
     /// The flag is consumed by the failing flush.
     flush_fail_once: bool,
+    /// Fail the next background-flush WRITER thread with an I/O
+    /// error (V0.13 review, B1/B2 test hook — see
+    /// `set_flush_writer_failure`). Unlike `flush_fail_once`,
+    /// which fails the flush TRIGGER, this fails the writer
+    /// AFTER the trigger: the WAL has rotated, the immutable
+    /// memtable is swapped out, and the thread reports the
+    /// error — the exact failure path `commit_pending_flush`
+    /// must survive. The flag is consumed by the failing
+    /// writer thread's spawn.
+    flush_writer_fail_once: bool,
     /// Transactions discarded during THIS open's WAL replay
     /// because their commit record's write count did not match
     /// the writes actually buffered (M4: a torn line inside a
@@ -165,6 +279,72 @@ pub struct Engine {
     /// (V0.12). One cache for the whole engine, so the limit is
     /// a real limit on SSTable memory, not per-table.
     block_cache: Arc<Mutex<BlockCache>>,
+    /// V0.13 configuration (env vars — see `config.rs`).
+    config: EngineConfig,
+    /// Id of the L1 (bottom-level) SSTable, if a levelled
+    /// compact / vacuum has created one (V0.13). Persisted in
+    /// the manifest; `None` means every live table is L0.
+    level1_id: Option<u64>,
+    /// Approximate bytes buffered in the memtable (key + value
+    /// bytes of the buffered chains; envelope overhead not
+    /// counted) — the byte half of the flush trigger (V0.13).
+    memtable_bytes: usize,
+    /// WAL generation counter (V0.13 rotation): the live WAL is
+    /// always `wal.log`; a background flush renames it to
+    /// `wal-{generation:06}.log` and opens a fresh `wal.log`.
+    wal_generation: u64,
+    /// Background flushes in flight (V0.13).
+    pending_flushes: VecDeque<PendingFlush>,
+    /// Memtables swapped out for background flushes, newest last
+    /// (V0.13). An immutable memtable stays READABLE until its
+    /// flush commits: the writer thread may not have finished
+    /// yet, and a committed write must be readable the moment
+    /// it is acked — it cannot wait for the SSTable. The read
+    /// path (`chain_for`, `keys_with_prefix_checked`) consults
+    /// these between the SSTables and the active memtable, in
+    /// swap order. Each entry is bound to its flush by id (see
+    /// `ImmutableMemtable`): `commit_pending_flush` drops only
+    /// the entry whose id matches the flush it commits, and
+    /// only after that flush's SSTable is durably committed —
+    /// a failed flush keeps its immutable (see `FailedFlush`).
+    immutable_memtables: VecDeque<ImmutableMemtable>,
+    /// Background flushes that failed and are waiting for their
+    /// synchronous retry (V0.13 review, B1/B2 — see
+    /// `FailedFlush`). FIFO: `retry_failed_flushes` drains
+    /// them oldest-first.
+    failed_flushes: VecDeque<FailedFlush>,
+    /// Rotated WAL generations replayed into the memtable at
+    /// open (V0.13 review, B1 follow-up): a generation whose
+    /// flush never committed survives on disk, and open replays
+    /// it — but a later `flush()` used to clear only the live
+    /// WAL, leaving the generation file behind. A compaction
+    /// after that flush could then drop the tombstone hiding
+    /// the generation's value, and the NEXT open replayed the
+    /// generation and resurrected it. `flush()` therefore
+    /// deletes these generations once their records are durable
+    /// in an SSTable (see `delete_replayed_generations`), and
+    /// a delete failure fails the flush instead of risking the
+    /// resurrection. The list is in generation order; entries
+    /// are removed as their files are deleted.
+    replayed_wal_generations: Vec<PathBuf>,
+    /// Corrupt lines seen in ROTATED WAL generations during
+    /// this open's replay (V0.13). Unlike the live WAL's count
+    /// they are NOT added to the cumulative total: a rotated
+    /// generation can be replayed again after a crash before
+    /// its flush commits, which would count the same line
+    /// twice. They are warned about on open, and reported here.
+    wal_rotated_corrupt_lines: u64,
+    /// Async-mode background syncer (V0.13): the stop channel
+    /// and the thread that fsyncs the WAL every
+    /// `group_commit_window_ms`. `None` in sync mode, or in
+    /// async mode with a zero window (fsync on flush/shutdown
+    /// only).
+    async_sync_stop: Option<Sender<()>>,
+    async_sync_handle: Option<JoinHandle<()>>,
+    /// The WAL file could not be reopened after a rotation
+    /// failure (V0.13): writes fail loudly instead of being
+    /// silently written to `/dev/null`.
+    wal_broken: bool,
     /// The last SSTable read error seen on a path that cannot
     /// return one (V0.12: `get` / `scan_prefix` keep their old
     /// signatures, so a corrupt block is reported loudly on
@@ -231,6 +411,20 @@ pub struct Stats {
     /// Last SSTable read error on a path that cannot return
     /// one (V0.12; see `Engine::last_sstable_error`).
     pub sstable_read_error: Option<String>,
+    /// V0.13 configuration, as one line (see `EngineConfig::describe`).
+    pub config: String,
+    /// Id of the L1 (bottom-level) SSTable, if one exists.
+    pub level1_sstable: Option<u64>,
+    /// Approximate bytes buffered in the memtable.
+    pub memtable_bytes: usize,
+    /// Background flushes currently in flight.
+    pub pending_flushes: usize,
+    /// Cumulative background flushes completed.
+    pub background_flushes: u64,
+    /// Cumulative WAL fsync groups (group commit).
+    pub group_commit_groups: u64,
+    /// Corrupt lines in rotated WAL generations this open.
+    pub wal_rotated_corrupt_lines: u64,
 }
 
 /// The result of a `VACUUM`: how many old versions were pruned,
@@ -244,25 +438,45 @@ pub struct VacuumReport {
 
 impl Engine {
     /// Open (or create) a database in `dir`. Replays the WAL so data
-    /// written before a crash comes back. The block-cache limit
-    /// comes from `ZENO_BLOCK_CACHE_MB` (default
-    /// `DEFAULT_BLOCK_CACHE_MB`); see `open_with_block_cache`.
+    /// written before a crash comes back. Configuration comes
+    /// from the environment (see `config.rs`); the block-cache
+    /// limit comes from `ZENO_BLOCK_CACHE_MB` (default
+    /// `DEFAULT_BLOCK_CACHE_MB`).
     pub fn open(dir: &Path) -> std::io::Result<Self> {
-        Self::open_with_block_cache(dir, block_cache_mb_from_env())
+        Self::open_with_config(dir, EngineConfig::from_env())
+    }
+
+    /// Open with an explicit V0.13 configuration (tests use this
+    /// instead of environment variables — env vars are
+    /// process-global, and tests run in parallel in one process).
+    pub fn open_with_config(dir: &Path, config: EngineConfig) -> std::io::Result<Self> {
+        Self::open_with_config_and_cache(
+            dir,
+            config,
+            Arc::new(Mutex::new(BlockCache::new(
+                block_cache_mb_from_env().clamp(1, 1024) * 1024 * 1024,
+            ))),
+        )
     }
 
     /// Block-cache limit in MiB from `ZENO_BLOCK_CACHE_MB`
     /// (V0.12). Missing, unparsable or zero means the default;
     /// the value is clamped to 1..=1024 MiB.
     pub fn open_with_block_cache(dir: &Path, block_cache_mb: usize) -> std::io::Result<Self> {
-        let block_cache = Arc::new(Mutex::new(BlockCache::new(
-            block_cache_mb.clamp(1, 1024) * 1024 * 1024,
-        )));
-        Self::open_with_cache(dir, block_cache)
+        Self::open_with_config_and_cache(
+            dir,
+            EngineConfig::from_env(),
+            Arc::new(Mutex::new(BlockCache::new(
+                block_cache_mb.clamp(1, 1024) * 1024 * 1024,
+            ))),
+        )
     }
 
-    /// Open with an explicit shared block cache.
-    fn open_with_cache(dir: &Path, block_cache: Arc<Mutex<BlockCache>>) -> std::io::Result<Self> {
+    fn open_with_config_and_cache(
+        dir: &Path,
+        config: EngineConfig,
+        block_cache: Arc<Mutex<BlockCache>>,
+    ) -> std::io::Result<Self> {
         // Lock FIRST, before touching any other file: a second process
         // must fail here, before it can read or rewrite shared state.
         let lock = DirLock::acquire(dir)?;
@@ -315,7 +529,8 @@ impl Engine {
         // rename in `SsTable::write` means the final name was never
         // reached, so they are safe to delete. (This also removes a
         // leftover `sst-manifest.json.tmp` — a half-written manifest
-        // from a crash mid-commit.)
+        // from a crash mid-commit — and a `*.tmp.blocks` scratch file
+        // from a crashed streaming compaction, V0.13.)
         let mut ids: Vec<u64> = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -323,7 +538,7 @@ impl Engine {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name.starts_with("sst-") && name.ends_with(".tmp") {
+            if name.starts_with("sst-") && name.ends_with(".tmp") || name.ends_with(".tmp.blocks") {
                 let _ = fs::remove_file(entry.path());
                 continue;
             }
@@ -342,8 +557,25 @@ impl Engine {
         // No manifest = a pre-V0.11 directory: every SSTable is
         // live, as before. The id bound for `next_sst_id` above
         // still counts orphans, so an id is never reused.
-        let live_ids: Option<BTreeSet<u64>> =
-            read_manifest(dir)?.map(|live| live.into_iter().collect());
+        let (live_ids, mut level1_id): (Option<BTreeSet<u64>>, Option<u64>) =
+            match read_manifest_full(dir)? {
+                Some((live, l1)) => (Some(live.into_iter().collect()), l1),
+                None => (None, None),
+            };
+        // V0.13: the manifest also names the L1 table, if one
+        // exists. A stale L1 (named but not live — e.g. a
+        // hand-edited manifest; the atomic manifest write cannot
+        // produce one) is warned about and forgotten, never trusted.
+        if let Some(l1) = level1_id {
+            let live = live_ids.as_ref();
+            if live.is_some_and(|set| !set.contains(&l1)) {
+                eprintln!(
+                    "warning: SSTable manifest names sst-{l1:06}.sst as the L1 table but it is \
+                     not in the live set; forgetting the L1 level (all live tables are L0)"
+                );
+                level1_id = None;
+            }
+        }
         if let Some(live) = &live_ids {
             for id in live {
                 if !ids.contains(id) {
@@ -427,32 +659,76 @@ impl Engine {
         // so its corrupt lines are all new. `flush()` also resets the
         // baseline in memory, which covers the case where the new WAL
         // has already grown past the old file's size.
-        let replayed = Wal::replay_reported(&wal_path);
+        // V0.13 WAL rotation: a background flush renames the live
+        // WAL to `wal-{generation:06}.log` and opens a fresh
+        // `wal.log`. Generations replay OLDEST first, then the
+        // live WAL — a generation's records predate everything
+        // in the live WAL, and its transaction commit markers
+        // live in the same file as its writes, so per-file
+        // replay order is exactly the write order.
+        let mut gen_paths: Vec<(u64, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if let Some(gen) = name
+                    .strip_prefix("wal-")
+                    .and_then(|n| n.strip_suffix(".log"))
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    gen_paths.push((gen, entry.path()));
+                }
+            }
+        }
+        gen_paths.sort();
+        let wal_generation = gen_paths.last().map_or(0, |(g, _)| *g) + 1;
+        let gen_replay =
+            Wal::replay_many(&gen_paths.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+        let live_replay = Wal::replay_reported(&wal_path);
+        // Rotated generations' corrupt lines are reported, but
+        // NOT added to the cumulative total (see the
+        // `wal_rotated_corrupt_lines` field docs): a generation
+        // can be replayed twice after a crash before its flush
+        // commits, which would count the same line twice.
+        let wal_rotated_corrupt_lines = gen_replay.corrupt_lines;
+        if wal_rotated_corrupt_lines > 0 {
+            eprintln!(
+                "warning: WAL replay: {} corrupt line(s) skipped in {} rotated WAL generation(s); \
+                 the affected write(s) are lost, later valid records were still replayed",
+                wal_rotated_corrupt_lines,
+                gen_paths.len()
+            );
+        }
+        let mut replay_records = gen_replay.records;
+        let live_corrupt_lines = live_replay.corrupt_lines;
+        let wal_corrupt_line_numbers = live_replay.corrupt_line_numbers;
+        replay_records.extend(live_replay.records);
         let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         if wal_len < meta.wal_size_seen {
             // New WAL generation (flush replaced the file).
-            meta.wal_corrupt_lines += replayed.corrupt_lines;
-            meta.wal_corrupt_lines_current = replayed.corrupt_lines;
-        } else if replayed.corrupt_lines > meta.wal_corrupt_lines_current {
+            meta.wal_corrupt_lines += live_corrupt_lines;
+            meta.wal_corrupt_lines_current = live_corrupt_lines;
+        } else if live_corrupt_lines > meta.wal_corrupt_lines_current {
             // Same WAL file, new corrupt line(s) appended since last open.
-            meta.wal_corrupt_lines += replayed.corrupt_lines - meta.wal_corrupt_lines_current;
-            meta.wal_corrupt_lines_current = replayed.corrupt_lines;
+            meta.wal_corrupt_lines += live_corrupt_lines - meta.wal_corrupt_lines_current;
+            meta.wal_corrupt_lines_current = live_corrupt_lines;
         }
         // Else: same WAL, nothing new — replaying it again must NOT
         // count the same corrupt lines a second time.
         meta.wal_size_seen = wal_len;
-        if replayed.corrupt_lines > 0 {
+        if live_corrupt_lines > 0 {
             eprintln!(
                 "warning: WAL replay: {} corrupt line(s) skipped in {}; \
                  corrupt line number(s): {:?} (lifetime total: {}); \
                  the affected write(s) are lost, later valid records were still replayed",
-                replayed.corrupt_lines,
+                live_corrupt_lines,
                 wal_path.display(),
-                replayed.corrupt_line_numbers,
+                wal_corrupt_line_numbers,
                 meta.wal_corrupt_lines
             );
         }
-        let wal_corrupt_line_numbers = replayed.corrupt_line_numbers;
 
         // V0.6 MVCC replay: the WAL holds versioned writes, not
         // plain values. A record WITHOUT a txn id is a V0.5 record:
@@ -484,13 +760,12 @@ impl Engine {
         // neither — a bare V0.5-style SSTable, the reviewer's M1
         // repro — trusts NO old envelope: every envelope-shaped
         // value in it reads back as the plain data it is.
-        let wal_max_txn: u64 = replayed
-            .records
+        let wal_max_txn: u64 = replay_records
             .iter()
             .filter_map(|r| r.txn)
             .max()
             .unwrap_or(0);
-        let wal_has_txn_records = replayed.records.iter().any(|r| r.txn.is_some());
+        let wal_has_txn_records = replay_records.iter().any(|r| r.txn.is_some());
         let old_envelope_limit: Option<u64> = if meta_existed {
             Some(meta.next_txn_id.max(wal_max_txn.saturating_add(1)))
         } else if wal_has_txn_records {
@@ -572,7 +847,7 @@ impl Engine {
         // match the writes actually buffered (M4): a torn line
         // inside a committed transaction.
         let mut count_discarded_txns: BTreeSet<u64> = BTreeSet::new();
-        for record in replayed.records {
+        for record in replay_records {
             if let Some(txn) = record.txn {
                 max_txn_seen = max_txn_seen.max(txn);
             }
@@ -660,11 +935,41 @@ impl Engine {
         meta.next_txn_id = meta.next_txn_id.max(max_txn_seen.saturating_add(1));
         let committed_watermark = meta.next_txn_id;
         let mut memtable = MemTable::new();
+        let mut memtable_bytes: usize = 0;
         for (key, chain) in &chains {
-            memtable.put(key, &encode_chain(chain));
+            let encoded = encode_chain(chain);
+            memtable_bytes += key.len() + encoded.len();
+            memtable.put(key, &encoded);
         }
 
-        let wal = Wal::open(&wal_path)?;
+        let wal = Wal::open_with_mode(&wal_path, config.sync_mode == SyncMode::Sync)?;
+        // V0.13 async mode: when a fsync window is configured, a
+        // background thread fsyncs the WAL every window — that is
+        // what makes async-acked writes durable eventually. With
+        // a zero window there is no thread: the WAL is fsynced
+        // only on flush / shutdown. The thread owns a cloned
+        // file handle (same file, independent position) and a
+        // stop channel; it is stopped in `shutdown_persist` and
+        // in `Drop`, with a final fsync before it exits.
+        let (async_sync_stop, async_sync_handle) =
+            if config.sync_mode == SyncMode::Async && config.group_commit_window_ms > 0 {
+                match wal.try_clone_file() {
+                    Ok(sync_file) => {
+                        let window = config.group_commit_window_ms;
+                        let (stop_tx, handle) = spawn_async_syncer(sync_file, window);
+                        (Some(stop_tx), Some(handle))
+                    }
+                    Err(e) => {
+                        eprintln!(
+                        "warning: async mode: could not start the background WAL syncer ({e}); \
+                             the WAL will be fsynced only on flush/shutdown"
+                    );
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
         Ok(Self {
             dir: dir.to_path_buf(),
             wal_path,
@@ -680,12 +985,93 @@ impl Engine {
             committed_watermark,
             old_envelope_limit,
             flush_fail_once: false,
+            flush_writer_fail_once: false,
             wal_discarded_txns: count_discarded_txns.len() as u64,
             active_txns: HashMap::new(),
             block_cache,
             last_sstable_error: None,
+            config,
+            level1_id,
+            memtable_bytes,
+            wal_generation,
+            pending_flushes: VecDeque::new(),
+            immutable_memtables: VecDeque::new(),
+            failed_flushes: VecDeque::new(),
+            // B1 follow-up: the generations replayed above live
+            // in the memtable now; `flush()` deletes their files
+            // once the memtable's records are durable in an
+            // SSTable, so a later compaction + reopen cannot
+            // resurrect their values.
+            replayed_wal_generations: gen_paths.iter().map(|(_, p)| p.clone()).collect(),
+            wal_rotated_corrupt_lines,
+            async_sync_stop,
+            async_sync_handle,
+            wal_broken: false,
             lock,
         })
+    }
+
+    /// The V0.13 configuration this engine runs with.
+    pub fn config(&self) -> EngineConfig {
+        self.config
+    }
+
+    /// Id of the L1 (bottom-level) SSTable, if one exists.
+    pub fn level1_id(&self) -> Option<u64> {
+        self.level1_id
+    }
+
+    /// Background flushes currently in flight.
+    pub fn pending_flushes(&self) -> usize {
+        self.pending_flushes.len()
+    }
+
+    /// Stop the async background WAL syncer, if one runs, with a
+    /// final fsync (V0.13). Best effort: a thread that already
+    /// exited is fine; the join is bounded by one sync.
+    fn stop_async_syncer(&mut self) {
+        if let Some(stop) = self.async_sync_stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.async_sync_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Re-point the async background WAL syncer at the CURRENT
+    /// live WAL file (M1, V0.13 review): stop the running
+    /// syncer (final fsync of the old file) and spawn a fresh
+    /// one from a clone of `self.wal`. Called after every
+    /// replacement of the live WAL file — the background-flush
+    /// rotation and `flush()`'s clear + reopen — so the window
+    /// fsyncs always land on the live generation, never on a
+    /// rotated (or deleted) one. No-op when no syncer runs:
+    /// in sync mode, in async mode with a zero window, when the
+    /// syncer failed to start at open — and after
+    /// `shutdown_persist` stopped it, so a shutdown flush
+    /// cannot resurrect it.
+    fn refresh_async_syncer(&mut self) {
+        if self.async_sync_handle.is_none() {
+            return;
+        }
+        self.stop_async_syncer();
+        if self.config.sync_mode == SyncMode::Async && self.config.group_commit_window_ms > 0 {
+            match self.wal.try_clone_file() {
+                Ok(sync_file) => {
+                    let (stop_tx, handle) =
+                        spawn_async_syncer(sync_file, self.config.group_commit_window_ms);
+                    self.async_sync_stop = Some(stop_tx);
+                    self.async_sync_handle = Some(handle);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: async mode: could not restart the background WAL syncer \
+                         after a WAL replacement ({e}); the WAL will be fsynced only on \
+                         flush/shutdown until the next open"
+                    );
+                }
+            }
+        }
     }
 
     pub fn put(&mut self, key: &str, value: &str) -> std::io::Result<()> {
@@ -703,17 +1089,139 @@ impl Engine {
         // statement cannot see it — an xmin of 0 would be visible
         // to every snapshot, which would break snapshot
         // isolation), then the WAL gets the write record PLUS a
-        // commit record: two fsyncs per put in V0.6, not one.
-        // That is the honest price of MVCC here (see README).
+        // commit record in ONE group-commit group: one fsync per
+        // put in V0.13 (V0.6–V0.12 did two fsyncs — one per
+        // record). The ack rule is unchanged: the caller only
+        // hears success after the group's fsync returns.
+        self.poll_flushes();
         let txn = self.alloc_txn_id();
-        self.wal.append(&WalRecord::put_txn(txn, key, value))?;
-        self.wal.append(&WalRecord::commit_count(txn, 1))?;
+        let records = [
+            WalRecord::put_txn(txn, key, value),
+            WalRecord::commit_count(txn, 1),
+        ];
+        self.append_grouped(&records)?;
         self.apply_committed_write(key, txn, Some(value.to_string()))?;
         self.committed.insert(txn);
         self.meta.puts += 1;
         // M3: the write is durable in the WAL already; a flush
         // failure here must not report the put as failed.
         self.swallow_flush_error("put");
+        Ok(())
+    }
+
+    /// Group commit (V0.13): append `records` to the WAL in
+    /// groups of at most `group_commit_max_batch` records, ONE
+    /// fsync per group (sync mode). The caller acks only after
+    /// ALL groups return — a failed group fails the whole call
+    /// BEFORE anything is applied to the memtable, so no write
+    /// is ever acked without its fsync. Callers put the commit
+    /// record LAST, so a crash mid-group leaves the transaction
+    /// uncommitted on replay (its earlier groups have no commit
+    /// marker and are discarded). In async mode the fsyncs are
+    /// skipped (same rule as `Wal::append` — see `config.rs`).
+    fn append_grouped(&mut self, records: &[WalRecord]) -> std::io::Result<()> {
+        if self.wal_broken {
+            return Err(std::io::Error::other(
+                "WAL is unusable after a failed WAL rotation (see the earlier error) — \
+                 restart the engine; committed data is safe in the rotated WAL generation",
+            ));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let max = self.config.group_commit_max_batch.max(1);
+        let groups = records.len().div_ceil(max);
+        for chunk in records.chunks(max) {
+            self.wal.append_batch(chunk)?;
+        }
+        self.meta.group_commit_groups += groups as u64;
+        Ok(())
+    }
+
+    /// Write several keys as ONE autocommit transaction, with
+    /// ONE fsync per group of at most `group_commit_max_batch`
+    /// records (V0.13 group commit). Every key is validated
+    /// BEFORE any WAL write, so a bad key (e.g. a reserved
+    /// `table:` prefix) fails the whole batch with nothing
+    /// applied — never a partial batch. Every write in the
+    /// batch is acked only after its group's fsync returns; a
+    /// failed fsync fails the whole batch, and the commit
+    /// record (last in the last group) is what makes the batch
+    /// durable — a crash before it replays none of the batch.
+    pub fn put_batch(&mut self, writes: &[(String, String)]) -> std::io::Result<()> {
+        for (key, _) in writes {
+            check_key_not_reserved(key)?;
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+        self.poll_flushes();
+        let txn = self.alloc_txn_id();
+        let mut records: Vec<WalRecord> = Vec::with_capacity(writes.len() + 1);
+        for (key, value) in writes {
+            records.push(WalRecord::put_txn(txn, key, value));
+        }
+        records.push(WalRecord::commit_count(txn, writes.len() as u64));
+        self.append_grouped(&records)?;
+        for (key, value) in writes {
+            self.apply_committed_write(key, txn, Some(value.clone()))?;
+            self.meta.puts += 1;
+        }
+        self.committed.insert(txn);
+        self.swallow_flush_error("put_batch");
+        Ok(())
+    }
+
+    /// fsync the WAL now (V0.13): the durability point for
+    /// async mode — writes acked in async mode become durable
+    /// here. In sync mode every append already fsynced, so this
+    /// is a no-op in effect. Used by `flush()` / shutdown and
+    /// by tests that need async writes to survive a reopen.
+    ///
+    /// What it covers (M1, V0.13 review): the live WAL file
+    /// AND every rotated WAL generation still on disk — the
+    /// generations of background flushes still in flight
+    /// (`pending_flushes`) and of flushes that failed and are
+    /// waiting for their retry (`failed_flushes`). A rotated
+    /// generation is a separate file from the live WAL, so
+    /// fsyncing only the live file would leave it un-fsynced;
+    /// in async mode its acked writes would then NOT be
+    /// durable at this call. Generations already deleted (their
+    /// flush committed) need no fsync — their data is in an
+    /// SSTable. A generation's fsync failure is warned about
+    /// but does not fail the call (the live WAL's fsync error
+    /// does propagate); a missing generation file is skipped
+    /// (it was deleted by a flush that committed concurrently
+    /// — the data is in the SSTable then).
+    pub fn sync_wal(&mut self) -> std::io::Result<()> {
+        self.wal.sync()?;
+        let mut generations: Vec<PathBuf> = self
+            .pending_flushes
+            .iter()
+            .map(|p| p.wal_gen_path.clone())
+            .collect();
+        generations.extend(self.failed_flushes.iter().map(|f| f.wal_gen_path.clone()));
+        for gen_path in generations {
+            match fs::File::open(&gen_path) {
+                Ok(file) => {
+                    if let Err(e) = file.sync_all() {
+                        eprintln!(
+                            "warning: sync_wal: could not fsync rotated WAL generation {} \
+                             ({e}); its writes may not be durable yet",
+                            gen_path.display()
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "warning: sync_wal: could not open rotated WAL generation {} \
+                         to fsync it ({e})",
+                        gen_path.display()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -732,15 +1240,21 @@ impl Engine {
         if writes.is_empty() {
             return Ok(());
         }
+        self.poll_flushes();
         let txn = self.alloc_txn_id();
+        let mut records: Vec<WalRecord> = Vec::with_capacity(writes.len() + 1);
         for (key, value) in writes {
             match value {
-                Some(v) => self.wal.append(&WalRecord::put_txn(txn, key, v))?,
-                None => self.wal.append(&WalRecord::del_txn(txn, key))?,
+                Some(v) => records.push(WalRecord::put_txn(txn, key, v)),
+                None => records.push(WalRecord::del_txn(txn, key)),
             }
         }
-        self.wal
-            .append(&WalRecord::commit_count(txn, writes.len() as u64))?;
+        records.push(WalRecord::commit_count(txn, writes.len() as u64));
+        // V0.13: one fsync per group, commit record last — the
+        // whole multi-write is one group (or a few, when it is
+        // bigger than the group cap), applied only after all
+        // groups succeed.
+        self.append_grouped(&records)?;
         for (key, value) in writes {
             self.apply_committed_write(key, txn, value.clone())?;
             match value {
@@ -757,11 +1271,23 @@ impl Engine {
     /// write as failed (M3): the data is durable in the WAL, and
     /// the next write retries the flush (the memtable is still
     /// full). Log it loudly instead of returning the error.
+    /// "Retried" here means precisely this (V0.13 review, B2):
+    /// a failed BACKGROUND flush is retried synchronously by
+    /// the next `flush()` / `compact()` / `vacuum()` (see
+    /// `retry_failed_flushes`) — until then its data stays
+    /// readable from its immutable memtable and its WAL
+    /// generation, and no tombstone is dropped while it is
+    /// outstanding. A failed SYNCHRONOUS flush trigger is
+    /// retried by the next write that finds the memtable still
+    /// full (the memtable and WAL are untouched by the
+    /// failure). Neither retry is a background re-queue: there
+    /// is no thread that re-flushes on its own.
     fn swallow_flush_error(&mut self, what: &str) {
         if let Err(e) = self.maybe_flush() {
             eprintln!(
                 "warning: {what}: the write is durable in the WAL, but the memtable flush \
-                 failed ({e}); data is safe, the flush will be retried on the next write"
+                 failed ({e}); data is safe, the flush will be retried by the next \
+                 flush()/compact()/vacuum()"
             );
         }
     }
@@ -775,10 +1301,14 @@ impl Engine {
     /// see `put_internal`).
     pub(crate) fn delete_internal(&mut self, key: &str) -> std::io::Result<()> {
         // Autocommit delete: same two-record pattern as `put`
-        // (write + commit), applied as a delete version.
+        // (write + commit), one group-commit group (V0.13).
+        self.poll_flushes();
         let txn = self.alloc_txn_id();
-        self.wal.append(&WalRecord::del_txn(txn, key))?;
-        self.wal.append(&WalRecord::commit_count(txn, 1))?;
+        let records = [
+            WalRecord::del_txn(txn, key),
+            WalRecord::commit_count(txn, 1),
+        ];
+        self.append_grouped(&records)?;
         self.apply_committed_write(key, txn, None)?;
         self.committed.insert(txn);
         self.meta.deletes += 1;
@@ -793,6 +1323,33 @@ impl Engine {
     /// commit (or put) still succeeds when its flush fails.
     pub fn set_flush_failure(&mut self, fail: bool) {
         self.flush_fail_once = fail;
+    }
+
+    /// Test hook (V0.13 review, B1/B2): make the next
+    /// background-flush WRITER thread fail with an I/O error
+    /// instead of writing its SSTable — the trigger itself
+    /// succeeds (WAL rotated, immutable swapped out), only the
+    /// writer fails, so the test exercises the real failure
+    /// path: `commit_pending_flush`'s error branch, the failed
+    /// queue, and the retry drain in `flush()`. The flag is
+    /// consumed when the writer thread is spawned. This is
+    /// deliberately separate from `set_flush_failure`, which
+    /// fails only the trigger / synchronous flush, never the
+    /// writer thread.
+    pub fn set_flush_writer_failure(&mut self, fail: bool) {
+        self.flush_writer_fail_once = fail;
+    }
+
+    /// Background flushes that failed and are waiting for their
+    /// synchronous retry in `flush()` (V0.13 review, B1/B2).
+    /// Zero in the normal case; non-zero means a writer, open
+    /// or manifest-commit failure happened and the data is
+    /// currently readable only from its immutable memtable +
+    /// WAL generation. `flush()` / `compact()` / `vacuum()`
+    /// refuse to proceed while this is non-zero and the retry
+    /// fails.
+    pub fn failed_flush_count(&self) -> usize {
+        self.failed_flushes.len()
     }
 
     /// Length of the version chain for `key` (B1 regression
@@ -829,6 +1386,11 @@ impl Engine {
 
     /// Like `get`, but a corrupt SSTable block is an error.
     pub fn get_checked(&mut self, key: &str) -> std::io::Result<Option<String>> {
+        // Commit any background flush that already finished, so
+        // its SSTable is visible (and its immutable memtable can
+        // go). Reads never wait for a flush still running — the
+        // immutable memtables keep that data readable meanwhile.
+        self.poll_flushes();
         let snapshot = self.current_snapshot();
         let chain = self.chain_for(key)?;
         Ok(resolve_visible(&chain, &snapshot, None, &|xid| {
@@ -885,42 +1447,55 @@ impl Engine {
                 "injected flush failure (test hook: set_flush_failure)",
             ));
         }
+        if self.wal_broken {
+            // The WAL could not be reopened after a rotation
+            // failure (M4): this engine can no longer write.
+            // Refuse the flush outright instead of clearing a
+            // WAL that is not really there — the data is safe
+            // in the rotated generation + immutable memtables,
+            // and the next open replays it.
+            return Err(std::io::Error::other(
+                "WAL is unusable after a failed WAL rotation (see the earlier error) — \
+                 restart the engine; committed data is safe in the rotated WAL generation",
+            ));
+        }
+        // V0.13: a synchronous flush first waits for every
+        // background flush to commit — only then is the WAL
+        // known to hold nothing but this memtable's records, so
+        // only then is it safe to clear it. (An explicit
+        // `flush` also drains pending flushes when the memtable
+        // itself is empty.)
+        self.wait_for_flushes();
+        // V0.13 review (B1/B2): drain failed background flushes
+        // BEFORE anything else — before the empty-memtable early
+        // return, before the live WAL is cleared, and therefore
+        // before any caller (`compact()`, `vacuum()`) merges
+        // SSTables and drops tombstones. The retry rewrites each
+        // failed flush's SSTable from its immutable memtable
+        // and commits it; only then is its immutable dropped.
+        // If the retry itself fails, this flush fails with the
+        // WAL and the memtables untouched: the delete that
+        // hides the failed flush's data stays in the live WAL,
+        // and no compaction may run until the retry succeeds.
+        // The memtable-empty early return below must NOT skip
+        // this drain — a compact after a failed flush has an
+        // empty active memtable and would otherwise merge and
+        // drop the tombstone while the old value still lives
+        // in the failed immutable.
+        self.retry_failed_flushes()?;
         if self.memtable.is_empty() {
+            // B1 follow-up: even with nothing to flush, the
+            // generations replayed at open must be deleted once
+            // their records are durable (after the drain above
+            // they are — in SSTables, or the generations held
+            // no committed records at all). Without this, a
+            // compact after this flush could drop a tombstone
+            // and the next open would replay the stale
+            // generation and resurrect the value.
+            self.delete_replayed_generations()?;
             return Ok(());
         }
-        let mut delta: Vec<(String, Option<String>)> = Vec::new();
-        for (key, stored) in self.memtable.entries() {
-            let Some(value) = stored else {
-                // A legacy tombstone (no envelope): pass through.
-                delta.push((key, None));
-                continue;
-            };
-            let chain = self.decode_stored(Some(&value));
-            // Versions this key already has in an SSTable, from
-            // every layer. Only `xmin`s are compared: a version
-            // superseded in the memtable (its `xmax` set there)
-            // is NOT re-written — the superseding version sits in
-            // a newer layer, and the read path scans newest-first,
-            // so the stale `xmax: null` on the old copy can never
-            // hide the newer version or resurrect the old one.
-            // Re-writing it would store every version twice.
-            let mut flushed: BTreeSet<u64> = BTreeSet::new();
-            for table in &self.sstables {
-                if let Some(found) = table.get(&key)? {
-                    for version in self.decode_stored(found.as_deref()) {
-                        flushed.insert(version.xmin);
-                    }
-                }
-            }
-            let new_versions: Vec<Version> = chain
-                .into_iter()
-                .filter(|v| !flushed.contains(&v.xmin))
-                .collect();
-            if new_versions.is_empty() {
-                continue;
-            }
-            delta.push((key, Some(encode_chain(&new_versions))));
-        }
+        let delta = self.delta_for_entries(self.memtable.entries())?;
         if delta.is_empty() {
             // Everything in the memtable was already durable in an
             // SSTable (e.g. a flush right after open, when the
@@ -929,8 +1504,18 @@ impl Engine {
             // still be cleared — every WAL record is already in
             // an SSTable too.
             self.memtable.clear();
+            self.memtable_bytes = 0;
             self.wal.clear()?; // old WAL records are now durable in the SSTable
-            self.wal = Wal::open(&self.wal_path)?; // fresh empty WAL
+            self.wal = Wal::open_with_mode(&self.wal_path, self.wal_syncs_on_append())?; // fresh empty WAL
+                                                                                         // B1 follow-up: the memtable just cleared held the
+                                                                                         // records replayed from rotated generations at open
+                                                                                         // — their files are redundant now (see
+                                                                                         // `delete_replayed_generations`); a later compact
+                                                                                         // must not run while one is still on disk.
+            self.delete_replayed_generations()?;
+            // M1: the WAL file was replaced — re-point the async
+            // syncer at the new file (no-op unless one runs).
+            self.refresh_async_syncer();
             self.meta.wal_corrupt_lines_current = 0;
             self.meta.wal_size_seen = 0;
             self.meta.flushes += 1;
@@ -960,22 +1545,644 @@ impl Engine {
         // duplicate a version).
         let mut live: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
         live.push(id);
-        write_manifest(&self.dir, &live)?;
+        write_manifest_with_level(&self.dir, &live, self.level1_id)?;
         self.sstables.insert(0, table); // newest first
         self.memtable.clear();
+        self.memtable_bytes = 0;
         self.wal.clear()?; // old WAL records are now durable in the SSTable
-        self.wal = Wal::open(&self.wal_path)?; // fresh empty WAL
-                                               // The WAL file is now a NEW generation: reset the corrupt-line
-                                               // baseline so the next open counts the new file's corrupt lines
-                                               // from zero instead of comparing them against the old file's
-                                               // count. The cumulative lifetime total above is NOT reset —
-                                               // that is the point of persisting it in meta.json (saved on
-                                               // drop). `wal_corrupt_line_numbers` is this open's only, and
-                                               // is left alone: it describes the WAL this engine opened with.
+        self.wal = Wal::open_with_mode(&self.wal_path, self.wal_syncs_on_append())?; // fresh empty WAL
+                                                                                     // B1 follow-up: see the empty-delta path above.
+        self.delete_replayed_generations()?;
+        // M1: the WAL file was replaced — re-point the async
+        // syncer at the new file (no-op unless one runs).
+        self.refresh_async_syncer();
+        // The WAL file is now a NEW generation: reset the corrupt-line
+        // baseline so the next open counts the new file's corrupt lines
+        // from zero instead of comparing them against the old file's
+        // count. The cumulative lifetime total above is NOT reset —
+        // that is the point of persisting it in meta.json (saved on
+        // drop). `wal_corrupt_line_numbers` is this open's only, and
+        // is left alone: it describes the WAL this engine opened with.
         self.meta.wal_corrupt_lines_current = 0;
         self.meta.wal_size_seen = 0;
         self.meta.flushes += 1;
         Ok(())
+    }
+
+    /// Does this engine's WAL fsync on append (sync mode)?
+    fn wal_syncs_on_append(&self) -> bool {
+        self.config.sync_mode == SyncMode::Sync
+    }
+
+    /// The flush delta for `entries` (V0.13, shared by the
+    /// synchronous flush and the background flush): only
+    /// versions the SSTables do not already hold (matched by
+    /// `xmin`) are written — see the B1 note in `flush()`'s
+    /// original body. A version superseded in the memtable (its
+    /// `xmax` set there) is NOT re-written: the superseding
+    /// version sits in a newer layer, and the read path scans
+    /// newest-first, so the stale `xmax: null` on the old copy
+    /// can never hide the newer version or resurrect the old
+    /// one. Re-writing it would store every version twice.
+    fn delta_for_entries(
+        &self,
+        entries: Vec<(String, Option<String>)>,
+    ) -> std::io::Result<Vec<(String, Option<String>)>> {
+        let mut delta: Vec<(String, Option<String>)> = Vec::new();
+        for (key, stored) in entries {
+            let Some(value) = stored else {
+                // A legacy tombstone (no envelope): pass through.
+                delta.push((key, None));
+                continue;
+            };
+            let chain = self.decode_stored(Some(&value));
+            let mut flushed: BTreeSet<u64> = BTreeSet::new();
+            for table in &self.sstables {
+                if let Some(found) = table.get(&key)? {
+                    for version in self.decode_stored(found.as_deref()) {
+                        flushed.insert(version.xmin);
+                    }
+                }
+            }
+            let new_versions: Vec<Version> = chain
+                .into_iter()
+                .filter(|v| !flushed.contains(&v.xmin))
+                .collect();
+            if new_versions.is_empty() {
+                continue;
+            }
+            delta.push((key, Some(encode_chain(&new_versions))));
+        }
+        Ok(delta)
+    }
+
+    /// Is the memtable over either of its limits (V0.13)?
+    fn memtable_over_limit(&self) -> bool {
+        if self.memtable.len() >= self.config.memtable_limit_entries {
+            return true;
+        }
+        self.config.memtable_limit_bytes > 0
+            && self.memtable_bytes >= self.config.memtable_limit_bytes
+    }
+
+    /// Background flush (V0.13): swap the full memtable out for
+    /// a fresh one, rotate the WAL, and hand the old memtable to
+    /// a writer thread — the write that filled the memtable
+    /// returns at once, instead of blocking on the SSTable
+    /// write + fsync + manifest commit (the V0.12 p99 spikes).
+    /// Backpressure: when `max_pending_flushes` flushes are
+    /// already in flight, this waits for one to finish first —
+    /// writes slow down, they are never dropped. A crash after
+    /// the WAL rotation replays the rotated generation on open,
+    /// so no committed data is lost even if the writer thread
+    /// never finishes (see the crash-hook test
+    /// `v13_bg_flush_crash_after_trigger_replays_wal`).
+    /// A WRITER failure is not a crash: the immutable memtable
+    /// and the WAL generation stay, the flush is recorded in
+    /// `failed_flushes`, and the next `flush()` /
+    /// `compact()` / `vacuum()` retries it synchronously
+    /// (see `retry_failed_flushes`) — it is never dropped and
+    /// never silently forgotten (B1/B2, V0.13 review). This
+    /// trigger itself does NOT retry failed flushes: the write
+    /// path stays non-blocking, and the retry happens where a
+    /// tombstone could be dropped, i.e. in `flush()`.
+    fn trigger_background_flush(&mut self) -> std::io::Result<()> {
+        if self.flush_fail_once {
+            // Test hook (M3), same as `flush()`: consume the flag
+            // and fail, without touching the memtable or the WAL.
+            // The caller (`swallow_flush_error`) logs it and the
+            // write still succeeds — the data is durable in the
+            // WAL, and the next write retries the flush (the
+            // memtable is still full).
+            self.flush_fail_once = false;
+            return Err(std::io::Error::other(
+                "injected flush failure (test hook: set_flush_failure)",
+            ));
+        }
+        if self.pending_flushes.len() >= self.config.max_pending_flushes {
+            // Backpressure: too many flushes in flight — wait
+            // for the oldest one to commit before starting
+            // another. The memtable is still full, so the next
+            // write will trigger again; nothing is lost.
+            self.wait_for_one_flush();
+        }
+        if self.memtable.is_empty() {
+            return Ok(());
+        }
+        let entries = self.memtable.entries();
+        let delta = self.delta_for_entries(entries)?;
+        // The SSTable id is assigned BEFORE the swap, so the
+        // immutable memtable can be bound to its flush by id
+        // from the start (see `ImmutableMemtable`): if anything
+        // below fails after the swap, the retry / restore paths
+        // know exactly which immutable belongs to this flush.
+        let id = self.next_sst_id;
+        self.next_sst_id += 1;
+        // Swap the memtable out for a fresh one — but keep the
+        // old one readable (see the `immutable_memtables` field
+        // docs): its entries are committed data, and they must
+        // stay visible until the flush's SSTable commits.
+        let old_memtable = std::mem::take(&mut self.memtable);
+        self.immutable_memtables.push_back(ImmutableMemtable {
+            id,
+            memtable: old_memtable,
+        });
+        self.memtable_bytes = 0;
+        // Rotate the WAL FIRST: close the live file, rename it
+        // to its generation name, sync the directory, open a
+        // fresh live WAL. New writes go to the fresh WAL from
+        // here on; the old generation is deleted only when its
+        // flush commits (see `commit_pending_flush`).
+        let gen = self.wal_generation;
+        self.wal_generation += 1;
+        let gen_path = self.dir.join(format!("wal-{gen:06}.log"));
+        self.wal.close()?;
+        let rotated = (|| -> std::io::Result<()> {
+            fs::rename(&self.wal_path, &gen_path)?;
+            sync_dir(&self.dir)?;
+            Ok(())
+        })();
+        if let Err(e) = rotated {
+            // The rename failed: the live WAL is still at its
+            // old path — reopen it and report the error. The
+            // memtable was already swapped, but its entries are
+            // still in the live WAL, so nothing is lost: put the
+            // swapped memtable back as the active one, and the
+            // next write retries the flush.
+            //
+            // M4 (V0.13 review): this is a production path, so
+            // a failed reopen must be a returned error, never a
+            // `panic!`. If even the plain reopen fails, the
+            // engine keeps an inert placeholder WAL (opened on
+            // `/dev/null`) and marks the WAL broken, so every
+            // later write fails loudly in `append_grouped`
+            // instead of vanishing — and `flush()` refuses to
+            // run at all while `wal_broken` is set.
+            match Wal::open_with_mode(&self.wal_path, self.wal_syncs_on_append()) {
+                Ok(wal) => self.wal = wal,
+                Err(reopen_err) => {
+                    self.wal_broken = true;
+                    match Wal::open(&self.wal_path) {
+                        Ok(wal) => self.wal = wal,
+                        Err(_) => {
+                            if let Ok(null_wal) = Wal::open(std::path::Path::new("/dev/null")) {
+                                self.wal = null_wal;
+                            }
+                            // If even /dev/null cannot be opened,
+                            // `self.wal` stays the closed handle
+                            // from `close()` — appends to it fail,
+                            // and `wal_broken` blocks `flush()`,
+                            // so no write can be silently lost.
+                        }
+                    }
+                    eprintln!(
+                        "warning: WAL rotation failed ({e}); the live WAL could not be \
+                         reopened either ({reopen_err}) — the WAL is marked broken, \
+                         restart the engine; committed data is safe in the WAL file"
+                    );
+                }
+            }
+            if let Some(old) = self.immutable_memtables.pop_back() {
+                // The popped entry must be THIS flush's
+                // immutable: it was just pushed, so it is the
+                // back — but verify the id rather than trusting
+                // the position, so a future reorder cannot
+                // silently restore the wrong memtable.
+                debug_assert_eq!(old.id, id);
+                self.memtable_bytes = old
+                    .memtable
+                    .entries()
+                    .iter()
+                    .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len))
+                    .sum();
+                self.memtable = old.memtable;
+            }
+            return Err(e);
+        }
+        match Wal::open_with_mode(&self.wal_path, self.wal_syncs_on_append()) {
+            Ok(fresh) => {
+                self.wal = fresh;
+                // M1: the live WAL file was replaced by the
+                // rotation — re-point the async syncer at the
+                // new file (no-op unless one runs).
+                self.refresh_async_syncer();
+            }
+            Err(e) => {
+                // The generation file holds every record; a
+                // reopen replays it. But this engine can no
+                // longer write — fail loudly instead of
+                // silently dropping writes. The immutable and
+                // the generation are NOT lost: record the flush
+                // as failed, so the next `flush()` retries it
+                // (its SSTable id is already reserved) instead
+                // of leaving it orphaned with no record.
+                self.wal_broken = true;
+                self.failed_flushes.push_back(FailedFlush {
+                    id,
+                    wal_gen_path: gen_path.clone(),
+                });
+                return Err(e);
+            }
+        }
+        let path = sstable_path(&self.dir, id);
+        let cache = Arc::clone(&self.block_cache);
+        let (tx, rx) = channel::<std::io::Result<()>>();
+        // The writer thread owns ONLY the delta and the path:
+        // it writes the SSTable file (atomic rename + fsync
+        // inside `write_with_options`) and reports. It never
+        // touches the manifest, the live set or the WAL — the
+        // engine commits those when the report arrives, under
+        // the engine lock, so the V0.11 commit order is
+        // unchanged. An empty delta writes no SSTable at all.
+        // The writer-failure test hook (`set_flush_writer_failure`)
+        // is consumed here, at spawn: when set, the thread
+        // reports an error without writing anything.
+        let writer_fail = std::mem::take(&mut self.flush_writer_fail_once);
+        let handle = std::thread::spawn(move || {
+            let result = if writer_fail {
+                Err(std::io::Error::other(
+                    "injected writer failure (test hook: set_flush_writer_failure)",
+                ))
+            } else if delta.is_empty() {
+                Ok(())
+            } else {
+                SsTable::write_with_options(
+                    &path,
+                    id,
+                    &delta,
+                    WriteOptions {
+                        block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                        cache: Some(cache),
+                    },
+                )
+                .map(|_| ())
+            };
+            let _ = tx.send(result);
+        });
+        self.pending_flushes.push_back(PendingFlush {
+            id,
+            wal_gen_path: gen_path,
+            rx,
+            handle,
+        });
+        Self::crash_hook("ZENO_CRASH_AFTER_BG_FLUSH_TRIGGER");
+        Ok(())
+    }
+
+    /// Commit one finished background flush (V0.13): the writer
+    /// thread's SSTable is now on disk, so it joins the live
+    /// set in the manifest (preserving the L1 level), and only
+    /// then is its WAL generation deleted — a crash before the
+    /// manifest commit replays the generation instead, a crash
+    /// after it replays nothing (the data is in the SSTable).
+    ///
+    /// V0.13 review (B1/B2) — the commit order is the whole
+    /// fix, so it is stated exactly:
+    /// * The immutable memtable is removed ONLY by id (never
+    ///   by position — the old code popped the FRONT immutable
+    ///   on any flush's success, so a second flush's success
+    ///   dropped the FIRST flush's memtable) and ONLY after
+    ///   the flush's data is durable in an SSTable (manifest
+    ///   committed, or empty delta — the data was already in
+    ///   the SSTables then). A manifest-commit or open failure
+    ///   leaves the immutable in place.
+    /// * A failed flush (writer error, unopenable SSTable,
+    ///   manifest-commit failure) is recorded in
+    ///   `failed_flushes` for a synchronous retry by the next
+    ///   `flush()` — the old warning claimed "the flush will
+    ///   be retried by the next flush" while no retry existed
+    ///   at all. Until the retry succeeds, the immutable stays
+    ///   readable and `flush()` / `compact()` / `vacuum()`
+    ///   refuse to proceed (see `retry_failed_flushes`), so a
+    ///   delete recorded after the failure can never be
+    ///   compacted away while the old value still lives in
+    ///   the failed immutable (B1).
+    fn commit_pending_flush(&mut self, pending: PendingFlush, result: std::io::Result<()>) {
+        match result {
+            Err(e) => {
+                eprintln!(
+                    "warning: background flush of SSTable {} failed ({e}); its WAL generation {} \
+                     stays on disk and its immutable memtable stays readable — data is safe, \
+                     the flush will be retried by the next flush()/compact()/vacuum() \
+                     (see retry_failed_flushes); until the retry succeeds, flush/compact/vacuum \
+                     refuse to proceed rather than risk dropping a tombstone over it",
+                    pending.id,
+                    pending.wal_gen_path.display()
+                );
+                // The immutable memtable stays readable: the data
+                // is still only in the WAL generation + this
+                // memtable. Record the failure for the retry —
+                // never silently forget it.
+                self.failed_flushes.push_back(FailedFlush {
+                    id: pending.id,
+                    wal_gen_path: pending.wal_gen_path,
+                });
+            }
+            Ok(()) => {
+                let path = sstable_path(&self.dir, pending.id);
+                if !path.exists() {
+                    // Empty delta: no SSTable was written, but
+                    // the WAL generation is fully durable in the
+                    // live SSTables already (that is why the
+                    // delta was empty) — delete the generation,
+                    // then drop the immutable: its data is in
+                    // the SSTables, so no read can lose it.
+                    if let Err(e) = fs::remove_file(&pending.wal_gen_path) {
+                        eprintln!(
+                            "warning: background flush: could not delete WAL generation {} ({e}); \
+                             it will be replayed (idempotently) on the next open",
+                            pending.wal_gen_path.display()
+                        );
+                    } else {
+                        let _ = sync_dir(&self.dir);
+                    }
+                    self.remove_immutable(pending.id);
+                    self.meta.background_flushes += 1;
+                    return;
+                }
+                match SsTable::open_with_cache(&path, pending.id, Arc::clone(&self.block_cache)) {
+                    Ok(table) => {
+                        let mut live: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
+                        live.push(pending.id);
+                        match write_manifest_with_level(&self.dir, &live, self.level1_id) {
+                            Ok(()) => {
+                                self.sstables.push(table);
+                                // Newest first (highest id first).
+                                self.sstables.sort_by_key(|t| std::cmp::Reverse(t.id));
+                                if let Err(e) = fs::remove_file(&pending.wal_gen_path) {
+                                    eprintln!(
+                                        "warning: background flush: SSTable {} committed, but its WAL \
+                                         generation {} could not be deleted ({e}); it will be replayed \
+                                         (idempotently) on the next open",
+                                        pending.id,
+                                        pending.wal_gen_path.display()
+                                    );
+                                } else {
+                                    let _ = sync_dir(&self.dir);
+                                }
+                                // Only NOW, with the manifest
+                                // committed, is the immutable
+                                // memtable no longer needed for
+                                // reads (B2: by id, after the
+                                // commit — never before it).
+                                self.remove_immutable(pending.id);
+                                self.meta.flushes += 1;
+                                self.meta.background_flushes += 1;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: background flush: SSTable {} written but the manifest \
+                                     commit failed ({e}); the table stays an orphan and its WAL \
+                                     generation {} will be replayed on the next open — data is safe, \
+                                     the flush will be retried by the next flush()/compact()/vacuum()",
+                                    pending.id,
+                                    pending.wal_gen_path.display()
+                                );
+                                // The immutable stays: the data
+                                // is NOT durably committed, and
+                                // dropping it would make it
+                                // invisible in-process (B2b).
+                                // Record the failure for retry —
+                                // the retry rewrites the same
+                                // SSTable id and commits it.
+                                self.failed_flushes.push_back(FailedFlush {
+                                    id: pending.id,
+                                    wal_gen_path: pending.wal_gen_path,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: background flush: SSTable {} was written but cannot be opened \
+                             ({e}); its WAL generation {} will be replayed on the next open — data is safe, \
+                             the flush will be retried by the next flush()/compact()/vacuum()",
+                            pending.id,
+                            pending.wal_gen_path.display()
+                        );
+                        // The immutable stays (B2b): the data is
+                        // not durably committed. Record the
+                        // failure for retry.
+                        self.failed_flushes.push_back(FailedFlush {
+                            id: pending.id,
+                            wal_gen_path: pending.wal_gen_path,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop the immutable memtable bound to flush `id`, if it
+    /// is still there (B2: by id, never by position — several
+    /// flushes may be in flight, and a failed one's immutable
+    /// must survive a later flush's success).
+    fn remove_immutable(&mut self, id: u64) {
+        self.immutable_memtables.retain(|m| m.id != id);
+    }
+
+    /// Delete the WAL generations replayed at open, now that
+    /// their records are durable in an SSTable (B1 follow-up —
+    /// see the `replayed_wal_generations` field docs). Only
+    /// call this once the memtable those records were replayed
+    /// into has been flushed (or drained through the failed
+    /// queue): `flush()` calls it after `wait_for_flushes` +
+    /// `retry_failed_flushes`, so by then every replayed
+    /// record is either in an SSTable or still in the live
+    /// memtable — and the live-memtable case cannot reach here,
+    /// because this runs only on the paths where the memtable
+    /// was just cleared (or was already empty, which means the
+    /// generations held no committed records at all). A
+    /// missing file is fine (already deleted); any other
+    /// delete error FAILS the flush — leaving the file behind
+    /// would let the next open replay it and resurrect a value
+    /// a compaction has since dropped. Files that failed to
+    /// delete stay in the list, so the next flush retries them.
+    fn delete_replayed_generations(&mut self) -> std::io::Result<()> {
+        if self.replayed_wal_generations.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<std::io::Error> = None;
+        let mut remaining: Vec<PathBuf> = Vec::new();
+        let mut deleted_any = false;
+        for gen_path in self.replayed_wal_generations.drain(..) {
+            match fs::remove_file(&gen_path) {
+                Ok(()) => deleted_any = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "warning: could not delete replayed WAL generation {} ({e}); \
+                         it will be retried by the next flush — compaction is blocked \
+                         until it is gone, so its values cannot resurrect",
+                        gen_path.display()
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    remaining.push(gen_path);
+                }
+            }
+        }
+        self.replayed_wal_generations = remaining;
+        if deleted_any {
+            // Sync the directory so the deletions survive a crash.
+            let _ = sync_dir(&self.dir);
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Retry every failed background flush, oldest first, in
+    /// the foreground (V0.13 review, B1/B2): for each failed
+    /// flush, recompute its delta from its immutable memtable
+    /// (versions already durable in an SSTable since the
+    /// failure are excluded by `delta_for_entries`, so a
+    /// retry never duplicates a version), write the SSTable
+    /// synchronously under the SAME id (the writer is
+    /// atomic: tmp file + fsync + rename, so rewriting the
+    /// orphan of a failed manifest commit is safe), commit
+    /// it in the manifest, delete its WAL generation, and
+    /// only then drop its immutable memtable. An empty delta
+    /// (everything already durable) deletes the generation
+    /// and drops the immutable with no SSTable write.
+    ///
+    /// Called at the top of `flush()` — which `compact()`,
+    /// `vacuum()` and shutdown all call first — so a failed
+    /// flush is retried before the live WAL is cleared or any
+    /// tombstone is dropped. On the FIRST error the drain
+    /// stops and the error propagates, with the failed flush
+    /// and its immutable still in place: the caller
+    /// (`flush()`) then fails too, so no compaction may run
+    /// while a failed flush is outstanding. This is the
+    /// retry the old warning claimed existed but did not.
+    fn retry_failed_flushes(&mut self) -> std::io::Result<()> {
+        while let Some(failed) = self.failed_flushes.front() {
+            let id = failed.id;
+            let gen_path = failed.wal_gen_path.clone();
+            let Some(pos) = self.immutable_memtables.iter().position(|m| m.id == id) else {
+                // The immutable is gone but the failure record
+                // survived (should not happen — the two are
+                // dropped together): the WAL generation still
+                // replays on the next open, so dropping the
+                // stale record is safe. Warn, drop it, move on.
+                eprintln!(
+                    "warning: retry of failed background flush {id}: its immutable memtable \
+                     is already gone; dropping the stale failure record (its WAL generation {} \
+                     still replays on the next open)",
+                    gen_path.display()
+                );
+                self.failed_flushes.pop_front();
+                continue;
+            };
+            let entries = self.immutable_memtables[pos].memtable.entries();
+            let delta = self.delta_for_entries(entries)?;
+            if delta.is_empty() {
+                if let Err(e) = fs::remove_file(&gen_path) {
+                    eprintln!(
+                        "warning: retry of failed background flush {id}: could not delete WAL \
+                         generation {} ({e}); it will be replayed (idempotently) on the next open",
+                        gen_path.display()
+                    );
+                } else {
+                    let _ = sync_dir(&self.dir);
+                }
+                self.remove_immutable(id);
+                self.failed_flushes.pop_front();
+                self.meta.background_flushes += 1;
+                continue;
+            }
+            let path = sstable_path(&self.dir, id);
+            SsTable::write_with_options(
+                &path,
+                id,
+                &delta,
+                WriteOptions {
+                    block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                    cache: Some(Arc::clone(&self.block_cache)),
+                },
+            )?;
+            let table = SsTable::open_with_cache(&path, id, Arc::clone(&self.block_cache))?;
+            let mut live: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
+            live.push(id);
+            write_manifest_with_level(&self.dir, &live, self.level1_id)?;
+            self.sstables.push(table);
+            self.sstables.sort_by_key(|t| std::cmp::Reverse(t.id));
+            if let Err(e) = fs::remove_file(&gen_path) {
+                eprintln!(
+                    "warning: retry of failed background flush {id}: SSTable committed, but its WAL \
+                     generation {} could not be deleted ({e}); it will be replayed \
+                     (idempotently) on the next open",
+                    gen_path.display()
+                );
+            } else {
+                let _ = sync_dir(&self.dir);
+            }
+            // Only now — manifest committed — drop the immutable.
+            self.remove_immutable(id);
+            self.failed_flushes.pop_front();
+            self.meta.flushes += 1;
+            self.meta.background_flushes += 1;
+        }
+        Ok(())
+    }
+
+    /// Poll finished background flushes and commit them, without
+    /// blocking (V0.13). Called at the top of every write path:
+    /// a flush that finished while other work was happening is
+    /// committed promptly, so its WAL generation does not linger
+    /// and its SSTable becomes visible to reads.
+    fn poll_flushes(&mut self) {
+        loop {
+            let Some(front) = self.pending_flushes.front() else {
+                return;
+            };
+            match front.rx.try_recv() {
+                Ok(result) => {
+                    let pending = self.pending_flushes.pop_front().expect("front was checked");
+                    self.commit_pending_flush(pending, result);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The writer thread died without reporting
+                    // (panic): treat it as a failed flush — the
+                    // WAL generation stays and replays on open.
+                    let pending = self.pending_flushes.pop_front().expect("front was checked");
+                    self.commit_pending_flush(
+                        pending,
+                        Err(std::io::Error::other(
+                            "background flush thread ended without reporting",
+                        )),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Wait for the OLDEST background flush to finish and commit
+    /// it (V0.13 backpressure). Blocks until that one flush
+    /// reports (or its thread disconnects).
+    fn wait_for_one_flush(&mut self) {
+        let Some(pending) = self.pending_flushes.pop_front() else {
+            return;
+        };
+        let result = pending.rx.recv().unwrap_or_else(|_| {
+            Err(std::io::Error::other(
+                "background flush thread ended without reporting",
+            ))
+        });
+        self.commit_pending_flush(pending, result);
+    }
+
+    /// Wait for ALL background flushes to finish and commit them
+    /// (V0.13). Used by `flush()`, `compact()`, `vacuum()` and
+    /// shutdown: those operations need a single, settled
+    /// generation before they rewrite the WAL or the manifest.
+    fn wait_for_flushes(&mut self) {
+        while !self.pending_flushes.is_empty() {
+            self.wait_for_one_flush();
+        }
     }
 
     /// Graceful shutdown (V0.8): flush the memtable to an SSTable
@@ -988,14 +2195,35 @@ impl Engine {
     /// the next open replays the WAL. `Drop` also saves meta, but
     /// this is the explicit shutdown path, with a real error.
     pub(crate) fn shutdown_persist(&mut self) -> std::io::Result<()> {
+        // V0.13: in async mode, fsync the WAL before flushing
+        // (the flush clears it — un-fsynced async writes must be
+        // durable in the SSTable first, which the flush does —
+        // but the sync here also covers the case where the
+        // memtable is empty and there is nothing to flush).
+        // The async syncer thread is stopped first, so it cannot
+        // fsync a file the flush is about to clear.
+        self.stop_async_syncer();
+        let _ = self.wal.sync();
         let flush_result = self.flush();
         let meta_result = self.save_meta();
         flush_result.and(meta_result)
     }
 
     fn maybe_flush(&mut self) -> std::io::Result<()> {
-        if self.memtable.is_full() {
-            self.flush()?;
+        if self.memtable_over_limit() {
+            if self.config.background_flush {
+                // The write that fills the memtable returns at
+                // once; the SSTable write happens on the
+                // background thread (see `trigger_background_flush`).
+                // A failure here (rotation / spawn) IS reported:
+                // unlike a synchronous flush failure, the data is
+                // still only in the WAL + memtable, and the next
+                // write retries — but the caller must know the
+                // trigger failed, so it is not swallowed.
+                self.trigger_background_flush()?;
+            } else {
+                self.flush()?;
+            }
         }
         Ok(())
     }
@@ -1022,8 +2250,8 @@ impl Engine {
     }
 
     /// Delete every SSTable file in the data directory except
-    /// `keep` (the newly committed table). This is the delete pass
-    /// of compaction/vacuum (V0.11, review finding 1): it removes
+    /// the ids in `keep`. This is the delete pass of
+    /// compaction/vacuum (V0.11, review finding 1): it removes
     /// the old generation AND any orphan files an earlier crashed
     /// compaction left behind — the delete list comes from the
     /// directory, not from the in-memory table list, because the
@@ -1033,7 +2261,9 @@ impl Engine {
     /// the manifest excludes it, but the operator must know the
     /// cleanup did not finish.) The engine holds the data-dir
     /// lock, so no other process can be writing SSTables here.
-    fn delete_old_sstables(&self, keep: u64) -> std::io::Result<()> {
+    /// V0.13: `keep` is a LIST — a tiered compact keeps the L1
+    /// table's file, so the delete pass must not remove it.
+    fn delete_sstables_except(&self, keep: &[u64]) -> std::io::Result<()> {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1041,7 +2271,7 @@ impl Engine {
                 continue;
             };
             if let Some(id) = parse_sstable_id(name) {
-                if id != keep {
+                if !keep.contains(&id) {
                     fs::remove_file(entry.path())?;
                 }
             }
@@ -1049,10 +2279,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Merge all SSTables (plus the memtable, flushed first) into ONE
-    /// SSTable, dropping overwritten values and tombstones. After this,
-    /// a deleted key is physically gone — a read can no longer find it
-    /// in any older layer.
+    /// Merge SSTables into fewer, dropping overwritten values and
+    /// tombstones. After this, a deleted key is physically gone — a
+    /// read can no longer find it in any older layer.
     ///
     /// V0.6: the merge is over VERSION CHAINS, not plain values.
     /// Each key's chain is concatenated oldest-first across all
@@ -1071,7 +2300,75 @@ impl Engine {
     /// discarded. A crash at any stage reopens to exactly one
     /// generation (see `crash_hook` and the manifest docs in
     /// `sstable.rs`).
+    ///
+    /// V0.13 policies (see `config.rs` / README): `compact()`
+    /// uses the configured policy — levelled (default) merges
+    /// EVERY live table into one new L1 table and drops
+    /// tombstones; tiered merges only the L0 tables into one new
+    /// L0 table, leaves L1 alone, and KEEPS tombstones (an older
+    /// version may still live in L1 below — dropping the marker
+    /// would resurrect it). The merge itself streams (see
+    /// `compact_streaming_inputs`): one block per input table in
+    /// memory at a time, raw payloads carried over unchanged
+    /// where the entry is untouched — the old materialised merge
+    /// survives as `compact_materialised`, for the bench
+    /// comparison only.
     pub fn compact(&mut self) -> std::io::Result<usize> {
+        self.compact_with_policy(self.config.compaction_policy)
+    }
+
+    /// Compact with an explicit policy (V0.13), streaming merge.
+    pub fn compact_with_policy(&mut self, policy: CompactionPolicy) -> std::io::Result<usize> {
+        self.compact_with_policy_streaming(policy, true)
+    }
+
+    /// Compact with an explicit policy using the OLD materialised
+    /// merge (V0.12: the whole merged map in memory). Kept for
+    /// the bench comparison (streaming vs materialised, same
+    /// workload) — `compact()` itself streams. Same policies,
+    /// same tombstone rules, same commit protocol.
+    pub fn compact_materialised(&mut self, policy: CompactionPolicy) -> std::io::Result<usize> {
+        self.compact_with_policy_streaming(policy, false)
+    }
+
+    /// Which tables a compact merges, whether tombstones may be
+    /// dropped, and whether the result becomes the new L1.
+    /// Levelled: every live table, tombstones dropped, result is
+    /// the new L1. Tiered: only the L0 tables; tombstones dropped
+    /// only when there is no L1 below (merging all L0 IS the
+    /// bottom then, and the result becomes L1); with an L1 below,
+    /// tombstones are kept and the L1 is untouched. When the only
+    /// live table is the L1 itself, it merges alone and stays L1.
+    fn compaction_plan(&self, policy: CompactionPolicy) -> (Vec<u64>, bool, bool) {
+        let all: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
+        let l0: Vec<u64> = self
+            .sstables
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| Some(*id) != self.level1_id)
+            .collect();
+        match policy {
+            CompactionPolicy::Levelled => (all, true, true),
+            CompactionPolicy::Tiered => {
+                if !l0.is_empty() {
+                    if self.level1_id.is_none() {
+                        (l0, true, true)
+                    } else {
+                        (l0, false, false)
+                    }
+                } else {
+                    // Only the L1 table is live.
+                    (all, true, true)
+                }
+            }
+        }
+    }
+
+    fn compact_with_policy_streaming(
+        &mut self,
+        policy: CompactionPolicy,
+        streaming: bool,
+    ) -> std::io::Result<usize> {
         if !self.active_txns.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1085,12 +2382,37 @@ impl Engine {
             // so do not count it.
             return Ok(0);
         }
+        let (inputs, drop_tombstones, new_l1_is_new) = self.compaction_plan(policy);
+        let id = self.next_sst_id;
+        self.next_sst_id += 1;
+        let path = sstable_path(&self.dir, id);
+        let new_table = if streaming {
+            self.compact_streaming_write(&path, id, &inputs, drop_tombstones)?
+        } else {
+            self.compact_materialised_write(&path, id, &inputs, drop_tombstones)?
+        };
+        self.commit_compacted(new_table, &inputs, new_l1_is_new)
+    }
+
+    /// The materialised merge (V0.12 shape, V0.13 plan): build
+    /// the merged map for the INPUT tables only, then write it
+    /// with the ordinary writer. Used by `compact_materialised`
+    /// (bench comparison) — not by `compact()`.
+    fn compact_materialised_write(
+        &self,
+        path: &Path,
+        id: u64,
+        inputs: &[u64],
+        drop_tombstones: bool,
+    ) -> std::io::Result<SsTable> {
         // Oldest layer first, so each key's versions concatenate in
         // chain order (oldest -> newest); `dedupe_chain` collapses
         // any version the old flush bug stored twice (B1).
-        // V0.12: entries stream in one block at a time.
         let mut merged: BTreeMap<String, Vec<Version>> = BTreeMap::new();
         for table in self.sstables.iter().rev() {
+            if !inputs.contains(&table.id) {
+                continue;
+            }
             for (k, v) in table.iter_entries()? {
                 merged
                     .entry(k)
@@ -1103,59 +2425,134 @@ impl Engine {
             .map(|(k, chain)| (k, dedupe_chain(vec![chain])))
             .filter_map(|(k, chain)| {
                 let newest = newest_version(&chain)?;
-                // Newest version is a delete: drop the key entirely.
-                newest.value.as_ref()?;
+                if newest.value.is_none() && drop_tombstones {
+                    // Newest version is a delete, and this merge
+                    // is the bottom level: drop the key entirely.
+                    return None;
+                }
                 // Prune the chain to its newest version only.
                 Some((k, Some(encode_chain(std::slice::from_ref(newest)))))
             })
             .collect();
-
-        // Write the merged table, commit it in the manifest, and
-        // only then delete the old files (V0.11 protocol — see the
-        // `compact` docs above). The manifest commit is the point
-        // of no return: after it, a crash leaves the old files on
-        // disk but out of the manifest, so the next open ignores
-        // them; before it, a crash leaves the new file orphaned
-        // and the old generation live.
-        let id = self.next_sst_id;
-        self.next_sst_id += 1;
-        let path = sstable_path(&self.dir, id);
-        // V0.12: the merged table is V2 and joins the shared cache.
-        let new_table = SsTable::write_with_options(
-            &path,
+        SsTable::write_with_options(
+            path,
             id,
             &live,
             WriteOptions {
                 block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
                 cache: Some(Arc::clone(&self.block_cache)),
             },
+        )
+    }
+
+    /// The streaming merge (V0.13): k-way merge over one
+    /// `EntryStream` per input table (oldest first), one block
+    /// per table in memory at a time, writing through
+    /// `SsTable::write_streaming`. Memory is O(blocks + index),
+    /// not O(the dataset). Entries whose stored value is already
+    /// exactly the merged result (one version, from one table)
+    /// carry their raw payload bytes over unchanged — no JSON
+    /// re-encode (see `MergeIter`).
+    fn compact_streaming_write(
+        &self,
+        path: &Path,
+        id: u64,
+        inputs: &[u64],
+        drop_tombstones: bool,
+    ) -> std::io::Result<SsTable> {
+        // Input tables, oldest first (lowest id first).
+        let tables: Vec<&SsTable> = {
+            let mut ts: Vec<&SsTable> = self
+                .sstables
+                .iter()
+                .filter(|t| inputs.contains(&t.id))
+                .collect();
+            ts.sort_by_key(|t| t.id);
+            ts
+        };
+        let expected_entries: usize = tables.iter().map(|t| t.len()).sum();
+        let max_txn_seen = std::rc::Rc::new(std::cell::Cell::new(
+            tables.iter().filter_map(|t| t.max_txn()).max().unwrap_or(0),
+        ));
+        let iter = MergeIter::new(
+            tables,
+            drop_tombstones,
+            self.old_envelope_limit,
+            std::rc::Rc::clone(&max_txn_seen),
+        );
+        let table = SsTable::write_streaming(
+            path,
+            id,
+            iter,
+            WriteOptions {
+                block_size: crate::sstable::DEFAULT_BLOCK_SIZE,
+                cache: Some(Arc::clone(&self.block_cache)),
+            },
+            expected_entries,
+            &max_txn_seen,
         )?;
+        Ok(table)
+    }
+
+    /// Commit a freshly written compacted table (V0.11 protocol,
+    /// V0.13 levels): the manifest is committed to name the kept
+    /// tables plus the new one (with the new L1, when this compact
+    /// creates one), and ONLY then are the merged tables' files
+    /// deleted — every unlink error and the final directory sync
+    /// propagate as the compaction's error. The manifest commit is
+    /// the point of no return: after it, a crash leaves the old
+    /// files on disk but out of the manifest, so the next open
+    /// ignores them; before it, a crash leaves the new file
+    /// orphaned and the old generation live. The in-memory live
+    /// set switches immediately after the manifest commit, before
+    /// the deletes (m3, V0.12 fix), so a failed delete can never
+    /// leave memory disagreeing with the manifest.
+    fn commit_compacted(
+        &mut self,
+        new_table: SsTable,
+        merged_ids: &[u64],
+        new_l1_is_new: bool,
+    ) -> std::io::Result<usize> {
+        let new_id = new_table.id;
         Self::crash_hook("ZENO_CRASH_AFTER_NEW_TABLE");
-        write_manifest(&self.dir, &[id])?;
-        // m3 (V0.12 fix): the in-memory live set switches to
-        // the new generation HERE, immediately after the
-        // manifest commit and BEFORE the old files are
-        // deleted. The old order (delete, sync, then assign)
-        // left the engine running on the old tables when a
-        // delete or the directory sync failed — and the next
-        // flush could then overwrite the manifest with the
-        // stale live set, resurrecting deleted data. Now a
-        // failed delete/sync still leaves memory agreeing
-        // with the manifest: only the new table is live.
-        // (A crash anywhere in this window is covered by the
-        // manifest either way — see the `compact` docs.)
-        let old_ids: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
-        self.sstables = vec![new_table];
-        // m1: the old tables' blocks must leave the shared
-        // cache with their files — dead blocks must not
-        // survive the table they came from.
+        let new_l1 = if new_l1_is_new {
+            Some(new_id)
+        } else {
+            self.level1_id
+        };
+        let kept_ids: Vec<u64> = self
+            .sstables
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| !merged_ids.contains(id))
+            .collect();
+        let mut live = kept_ids.clone();
+        live.push(new_id);
+        write_manifest_with_level(&self.dir, &live, new_l1)?;
+        // Switch the in-memory live set HERE, before deleting.
+        let old_tables = std::mem::take(&mut self.sstables);
+        let mut kept_tables: Vec<SsTable> = Vec::new();
+        for table in old_tables {
+            if !merged_ids.contains(&table.id) {
+                kept_tables.push(table);
+            }
+        }
+        kept_tables.push(new_table);
+        kept_tables.sort_by_key(|t| std::cmp::Reverse(t.id));
+        self.sstables = kept_tables;
+        self.level1_id = new_l1;
+        // m1: the merged tables' blocks must leave the shared
+        // cache with their files — dead blocks must not survive
+        // the table they came from.
         if let Ok(mut cache) = self.block_cache.lock() {
-            for old_id in &old_ids {
+            for old_id in merged_ids {
                 cache.invalidate_table(*old_id);
             }
         }
         Self::crash_hook("ZENO_CRASH_AFTER_MANIFEST");
-        self.delete_old_sstables(id)?;
+        let mut keep = kept_ids.clone();
+        keep.push(new_id);
+        self.delete_sstables_except(&keep)?;
         sync_dir(&self.dir)?;
         // No transaction is live (checked above), so every id
         // below `next_txn_id` is covered by the watermark now:
@@ -1276,7 +2673,10 @@ impl Engine {
             },
         )?;
         Self::crash_hook("ZENO_CRASH_AFTER_NEW_TABLE");
-        write_manifest(&self.dir, &[id])?;
+        // V0.13: a vacuum merges EVERYTHING, so the result is
+        // the new bottom level (L1) — same rule as a levelled
+        // compact.
+        write_manifest_with_level(&self.dir, &[id], Some(id))?;
         // m3 (V0.12 fix — see `compact`): switch the
         // in-memory live set to the new generation
         // immediately after the manifest commit, before the
@@ -1284,6 +2684,7 @@ impl Engine {
         // cannot leave memory disagreeing with the manifest.
         let old_ids: Vec<u64> = self.sstables.iter().map(|t| t.id).collect();
         self.sstables = vec![new_table];
+        self.level1_id = Some(id);
         // m1: drop the old tables' blocks from the cache.
         if let Ok(mut cache) = self.block_cache.lock() {
             for old_id in &old_ids {
@@ -1291,7 +2692,7 @@ impl Engine {
             }
         }
         Self::crash_hook("ZENO_CRASH_AFTER_MANIFEST");
-        self.delete_old_sstables(id)?;
+        self.delete_sstables_except(&[id])?;
         sync_dir(&self.dir)?;
         self.meta.vacuums += 1;
         Ok(VacuumReport {
@@ -1355,6 +2756,7 @@ impl Engine {
 
     /// Like `scan_prefix`, but a corrupt SSTable block is an error.
     pub fn scan_prefix_checked(&mut self, prefix: &str) -> std::io::Result<Vec<(String, String)>> {
+        self.poll_flushes();
         let snapshot = self.current_snapshot();
         let mut out = Vec::new();
         for key in self.keys_with_prefix_checked(prefix)? {
@@ -1407,6 +2809,13 @@ impl Engine {
         for (k, _) in self.memtable.scan_prefix(prefix) {
             keys.insert(k);
         }
+        // V0.13: immutable memtables hold keys whose flush has
+        // not committed yet — scans must see them too.
+        for mem in &self.immutable_memtables {
+            for (k, _) in mem.memtable.scan_prefix(prefix) {
+                keys.insert(k);
+            }
+        }
         for table in &self.sstables {
             for (k, _) in table.scan_prefix(prefix)? {
                 keys.insert(k);
@@ -1437,6 +2846,13 @@ impl Engine {
             sstable_memory_bytes: self.sstable_memory_bytes(),
             sstable_disk_bytes: self.sstables.iter().map(SsTable::file_len).sum(),
             sstable_read_error: self.last_sstable_error.clone(),
+            config: self.config.describe(),
+            level1_sstable: self.level1_id,
+            memtable_bytes: self.memtable_bytes,
+            pending_flushes: self.pending_flushes.len(),
+            background_flushes: self.meta.background_flushes,
+            group_commit_groups: self.meta.group_commit_groups,
+            wal_rotated_corrupt_lines: self.wal_rotated_corrupt_lines,
         }
     }
 
@@ -1531,6 +2947,13 @@ impl Engine {
                 layers.push(self.decode_stored(found.as_deref()));
             }
         }
+        // V0.13: immutable memtables, oldest first — they hold
+        // committed writes whose SSTable has not committed yet.
+        for mem in &self.immutable_memtables {
+            if let Some(found) = mem.memtable.get(key) {
+                layers.push(self.decode_stored(found.as_deref()));
+            }
+        }
         if let Some(found) = self.memtable.get(key) {
             layers.push(self.decode_stored(found.as_deref()));
         }
@@ -1568,7 +2991,17 @@ impl Engine {
             }
         }
         chain.push(Version::new(xmin, value));
-        self.memtable.put(key, &encode_chain(&chain));
+        let encoded = encode_chain(&chain);
+        // V0.13: track the memtable's approximate buffered bytes
+        // (the byte half of the flush trigger). The delta is the
+        // new chain's size minus the old one — approximated by
+        // the new encoded length when the chain grew, which is
+        // exact enough for a trigger (it is a limit, not an
+        // accounting ledger).
+        self.memtable_bytes = self
+            .memtable_bytes
+            .saturating_add(key.len() + encoded.len());
+        self.memtable.put(key, &encoded);
         Ok(())
     }
 
@@ -1577,6 +3010,7 @@ impl Engine {
     /// The transaction's writes will live only in its buffer
     /// until COMMIT.
     pub fn begin(&mut self) -> u64 {
+        self.poll_flushes();
         let id = self.alloc_txn_id();
         let snapshot = self.current_snapshot();
         self.active_txns.insert(id, Txn::new(id, snapshot));
@@ -1727,17 +3161,20 @@ impl Engine {
             }
         }
         let write_count = txn_data.writes.len() as u64;
+        // V0.13: the whole commit is one group (or a few groups,
+        // when it is bigger than the group cap), commit record
+        // last — so a crash mid-commit replays either all of it
+        // or none of it, exactly as before, with one fsync per
+        // group instead of one per record.
+        let mut records: Vec<WalRecord> = Vec::with_capacity(txn_data.writes.len() + 1);
         for (key, value) in &txn_data.writes {
-            let appended = match value {
-                Some(v) => self.wal.append(&WalRecord::put_txn(txn, key, v)),
-                None => self.wal.append(&WalRecord::del_txn(txn, key)),
-            };
-            if let Err(e) = appended {
-                self.aborted.insert(txn);
-                return Err(CommitError::Io(e));
+            match value {
+                Some(v) => records.push(WalRecord::put_txn(txn, key, v)),
+                None => records.push(WalRecord::del_txn(txn, key)),
             }
         }
-        if let Err(e) = self.wal.append(&WalRecord::commit_count(txn, write_count)) {
+        records.push(WalRecord::commit_count(txn, write_count));
+        if let Err(e) = self.append_grouped(&records) {
             self.aborted.insert(txn);
             return Err(CommitError::Io(e));
         }
@@ -1755,9 +3192,12 @@ impl Engine {
         // M3: the commit is durable in the WAL already; a flush
         // failure here must not report the commit as failed (the
         // old code did exactly that, against its own comment).
-        // Log it and return Ok — the flush is retried on the
-        // next write. (In practice the memtable only flushes at
-        // 64 entries.)
+        // Log it and return Ok — the retry rule is the one in
+        // `swallow_flush_error` (a failed background flush is
+        // retried by the next flush()/compact()/vacuum(), a
+        // failed trigger by the next write that finds the
+        // memtable still full). (In practice the memtable only
+        // flushes at 64 entries.)
         self.swallow_flush_error("commit");
         Ok(())
     }
@@ -1846,6 +3286,156 @@ impl Engine {
             .ok_or_else(|| format!("no such savepoint '{name}'"))?;
         t.savepoints.truncate(pos);
         Ok(())
+    }
+}
+
+/// K-way merge iterator for streaming compaction (V0.13).
+/// Holds one `EntryStream` per input table (oldest first) and
+/// yields one merged `StreamEntry` per distinct key, in sorted
+/// order. Per key: the tables' stored values are decoded and
+/// concatenated oldest-first, deduped by `xmin`, pruned to the
+/// newest version; a newest-delete is dropped when
+/// `drop_tombstones` (this merge is the bottom level) and kept
+/// as a single delete version otherwise. Raw carry-over: when a
+/// key comes from exactly one table and its stored value decodes
+/// to exactly one version — i.e. the stored bytes ARE the merged
+/// result — the stored payload bytes + CRC are carried over
+/// verbatim instead of re-encoding the value. The highest
+/// transaction id seen in any decoded chain is recorded in
+/// `max_txn_seen` (shared with the writer, which reads it after
+/// the iterator is exhausted — see `write_streaming`).
+struct MergeIter<'a> {
+    streams: Vec<crate::sstable::EntryStream<'a>>,
+    heads: Vec<Option<crate::sstable::RawEntry>>,
+    drop_tombstones: bool,
+    old_envelope_limit: Option<u64>,
+    max_txn_seen: std::rc::Rc<std::cell::Cell<u64>>,
+    /// A stream read error that arrived while advancing a head:
+    /// it is reported on the next `next()` call, in order.
+    error: Option<std::io::Error>,
+}
+
+impl<'a> MergeIter<'a> {
+    fn new(
+        tables: Vec<&'a SsTable>,
+        drop_tombstones: bool,
+        old_envelope_limit: Option<u64>,
+        max_txn_seen: std::rc::Rc<std::cell::Cell<u64>>,
+    ) -> Self {
+        let mut streams = Vec::with_capacity(tables.len());
+        let mut heads = Vec::with_capacity(tables.len());
+        let mut error = None;
+        for table in tables {
+            let mut stream = table.stream_entries();
+            match stream.next() {
+                Some(Ok(entry)) => heads.push(Some(entry)),
+                Some(Err(e)) => {
+                    if error.is_none() {
+                        error = Some(e);
+                    }
+                    heads.push(None);
+                }
+                None => heads.push(None),
+            }
+            streams.push(stream);
+        }
+        Self {
+            streams,
+            heads,
+            drop_tombstones,
+            old_envelope_limit,
+            max_txn_seen,
+            error,
+        }
+    }
+}
+
+impl<'a> Iterator for MergeIter<'a> {
+    type Item = std::io::Result<StreamEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.error.take() {
+            return Some(Err(e));
+        }
+        loop {
+            let min_key = self
+                .heads
+                .iter()
+                .flatten()
+                .map(|h| h.key.as_str())
+                .min()?
+                .to_string();
+            // Collect every table's copy of this key, advancing
+            // each stream that contributed one.
+            let mut candidates: Vec<crate::sstable::RawEntry> = Vec::new();
+            for i in 0..self.heads.len() {
+                let Some(head) = self.heads[i].take() else {
+                    continue;
+                };
+                if head.key == min_key {
+                    candidates.push(head);
+                    match self.streams[i].next() {
+                        Some(Ok(entry)) => self.heads[i] = Some(entry),
+                        // First stream error wins; later ones are
+                        // swallowed (the merge stops at the first
+                        // error anyway).
+                        Some(Err(e)) => {
+                            self.error.get_or_insert(e);
+                        }
+                        None => {}
+                    }
+                } else {
+                    self.heads[i] = Some(head);
+                }
+            }
+            let mut chains: Vec<Vec<Version>> = Vec::with_capacity(candidates.len());
+            for raw in &candidates {
+                let chain = decode_chain_limited(raw.value.as_deref(), self.old_envelope_limit);
+                for version in &chain {
+                    let mut m = self.max_txn_seen.get().max(version.xmin);
+                    if let Some(xmax) = version.xmax {
+                        m = m.max(xmax);
+                    }
+                    self.max_txn_seen.set(m);
+                }
+                chains.push(chain);
+            }
+            let chain = dedupe_chain(chains);
+            let Some(newest) = newest_version(&chain) else {
+                continue;
+            };
+            if newest.value.is_none() {
+                if self.drop_tombstones {
+                    // Bottom level: the delete and everything
+                    // below it are physically gone.
+                    continue;
+                }
+                // Not the bottom level: keep one delete version
+                // so older versions in the tables below stay
+                // hidden behind it.
+                return Some(Ok(StreamEntry {
+                    key: min_key,
+                    raw: None,
+                    value: Some(encode_chain(std::slice::from_ref(newest))),
+                }));
+            }
+            if candidates.len() == 1 && chain.len() == 1 {
+                // Raw carry-over: this key's stored bytes decode
+                // to exactly the merged result — copy them
+                // verbatim, no re-encode.
+                let raw = candidates.into_iter().next().expect("one candidate");
+                return Some(Ok(StreamEntry {
+                    key: min_key,
+                    raw: Some((raw.payload, raw.crc)),
+                    value: None,
+                }));
+            }
+            return Some(Ok(StreamEntry {
+                key: min_key,
+                raw: None,
+                value: Some(encode_chain(std::slice::from_ref(newest))),
+            }));
+        }
     }
 }
 
@@ -1975,12 +3565,20 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Persist the cumulative counters (best effort — a failure here
-        // must not lose data, it only makes `stats` less complete).
-        // The WAL is deliberately NOT touched here: it must survive
-        // process exit and be replayed on the next open. It is only
-        // cleared inside `flush()`, once its records are safely inside
-        // an SSTable.
+        // V0.13: settle background work before the process goes
+        // away — stop the async WAL syncer (final fsync), wait
+        // for in-flight background flushes to commit (their
+        // SSTables join the manifest; their WAL generations are
+        // deleted), then persist the counters. Best effort
+        // throughout: a failure here must not lose data, it only
+        // makes `stats` less complete — uncommitted flush data
+        // is still in its WAL generation and replays on the next
+        // open. The WAL itself is deliberately NOT touched here:
+        // it must survive process exit and be replayed on the
+        // next open. It is only cleared inside `flush()`, once
+        // its records are safely inside an SSTable.
+        self.stop_async_syncer();
+        self.wait_for_flushes();
         let _ = self.save_meta();
     }
 }

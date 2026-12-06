@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod bench;
 pub mod bloom;
+pub mod config;
 pub mod doc;
 pub mod engine;
 pub mod extended;

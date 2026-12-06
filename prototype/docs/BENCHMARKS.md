@@ -45,7 +45,12 @@ the next flush/compaction — see README "SSTable format".
   page cache in that window — so those counters are reported
   as observed, not as a per-operation disk cost.
 - Build: `cargo build --release` (opt-level 2), Zeno 0.12.0
-  (and 0.11.0 for the baseline table).
+  (and 0.11.0 for the baseline table). V0.13 numbers below
+  are Zeno 0.13.0, same machine, same command — plus a
+  focused real-disk measurement (`examples/measure_group_commit.rs`,
+  see the V0.13 section) because the full bench on this
+  machine's real disk would take tens of minutes (one fsync
+  costs ~10 ms there).
 - Command: `./target/release/zeno bench --rows 100,1000,10000`
   (full run — the V0.12 sections included). `--quick` runs
   only the row-count section.
@@ -297,9 +302,12 @@ one fsync) with plain legacy values, which decode as one
 engine — verified above by the three `get` runs. The
 directory is completed with a real `sst-manifest.json`
 naming the table. What this does NOT measure: put
-throughput on a real disk at this size, and a compaction
-of an 841 MB table (compaction still materialises the
-merged map in memory — a pre-existing limit).
+throughput on a real disk at this size. (V0.12 also did
+not measure a compaction of this table: compaction then
+materialised the merged map in memory. V0.13's streaming
+compaction removes that limit in design — see the V0.13
+section — but a streaming compact of THIS 841 MB table
+was still not run, so it is not claimed here.)
 
 > **Still not larger than RAM.** The sandbox has ~6 GiB
 > of RAM (cgroup limit) and this dataset is 841 MB, so
@@ -335,3 +343,213 @@ The same command twice, back to back:
   is: open memory is ~70x smaller for a 55 MB SSTable,
   reopen takes 25 ms for 1540 SSTables, and every block
   read is checksum-verified.
+
+## V0.13 numbers (2026-11-29, same machine, release)
+
+`zeno bench --rows 100,1000,10000`, Zeno 0.13.0, full run
+(tmpfs, same method as V0.12 — warmup, 3 runs, median).
+One change in what a put costs: V0.12 did **two** WAL
+fsyncs per autocommit put (write record + commit record);
+V0.13 writes both records in **one fsync group** (one
+`append_batch`), so a put is one fsync group, not two.
+
+| workload | rows | ops/s | median µs | p95 µs | p99 µs | mean µs |
+|---|---|---|---|---|---|---|
+| KV put | 100 | 94,540 | 4.4 | 20.9 | 107.7 | 10.2 |
+| KV get | 100 | 402,442 | 1.9 | 2.2 | 3.8 | 2.1 |
+| table insert | 100 | 28,950 | 24.1 | 57.5 | 198.6 | 34.3 |
+| KV put | 1000 | 64,414 | 5.7 | 15.0 | 248.5 | 15.1 |
+| KV get | 1000 | 146,048 | 3.3 | 23.0 | 68.8 | 6.4 |
+| table insert | 1000 | 21,853 | 29.8 | 107.7 | 530.0 | 45.6 |
+| KV put | 10000 | 23,753 | 17.8 | 45.7 | 985.5 | 41.7 |
+| KV get | 10000 | 48,201 | 16.2 | 47.1 | 81.6 | 20.2 |
+| table insert | 10000 | 8,652 | 66.1 | 132.5 | 2,570.1 | 115.4 |
+
+Full scans (V0.13): 100 rows in 0.7 ms (7.3 µs/row);
+1000 rows in 11.0 ms (11.0 µs/row); 10000 rows in 572.7 ms
+(57.3 µs/row).
+
+**V0.12 vs V0.13, read honestly:** at 10,000 rows, put
+19,568 → 23,753 ops/s (median 20.4 → 17.8 µs, p99
+1,346.2 → 985.5 µs), get 42,826 → 48,201 ops/s (median
+17.5 → 16.2 µs, p99 96.9 → 81.6 µs), insert 8,317 →
+8,652 ops/s (median 66.5 → 66.1 µs, p99 3,035.2 →
+2,570.1 µs). The put gain is the one-fsync-group change
+(and the p99 gain is the background flush — see below);
+get is unchanged in code and its small move is within
+run-to-run variance (see "Run-to-run variance": single
+throughput samples vary ~2x). No claim beyond that.
+
+### Group commit on/off (tmpfs, n=5000 puts, ~60-byte values)
+
+Same workload, back to back, from the full bench run:
+
+| arm | ops/s | median µs | p95 µs | p99 µs | fsync groups |
+|---|---|---|---|---|---|
+| single puts (1 group each) | 119,458 | 4.1 | 12.1 | 133.0 | 5000 |
+| `put_batch` x1000 (1 group per 64 records) | 298,656 | 2.7 | 3.4 | 3.4 | 80 |
+| async, window 0 (no fsync per write) | 83,786 | 3.9 | 11.6 | 133.0 | — |
+
+The batch arm is 2.5x the single-put arm on tmpfs
+because it does 80 write+fsync syscalls instead of
+5000. The async arm is NOT faster than the single-put
+arm here — on tmpfs an fsync costs almost nothing, so
+removing it saves nothing measurable, and the 0.04 s vs
+0.06 s totals are run-to-run noise (the async arm ran
+last). The async number is reported as measured, not as
+a claim that async is slower: tmpfs cannot measure the
+fsync cost. The real-disk measurement below is the one
+that matters for fsync.
+
+### Group commit on/off (real disk, focused measurement)
+
+The full bench on this machine's real disk would take
+tens of minutes (one fsync costs ~10 ms there), so the
+group-commit comparison was measured separately with
+`examples/measure_group_commit.rs` (200 puts per arm,
+memtable limit huge so no flush runs, same keys, same
+directory, back to back; `bench-data/gc-disk`, kept):
+
+| arm | ops/s | median µs | p95 µs | fsync groups |
+|---|---|---|---|---|
+| single puts, real disk | 86 | 11,478.6 | 15,323.6 | 200 |
+| `put_batch` x100, real disk | 4,158 | 256.1 | 256.1 | 4 |
+| single puts, tmpfs (same example) | 256,789 | 2.9 | 4.8 | 200 |
+| `put_batch` x100, tmpfs (same example) | 871,061 | 1.0 | 1.0 | 4 |
+
+On the real disk, batching 200 puts into 4 fsync groups
+is **~48x** the single-put throughput (86 → 4,158
+ops/s) — the whole gain is fsyncs not done (200 → 4).
+On tmpfs the same comparison is 3.4x. The full bench's
+own real-disk rows=100 section (aborted run, kept in the
+log) agrees with the single-put arm: KV put 79 ops/s,
+median 11,504.7 µs, p95 18,237.2 µs, p99 36,181.3 µs —
+one fsync per put at ~11.5 ms. V0.12's 2-fsync put would
+have cost roughly twice that per put on this disk; it
+was not re-measured on the real disk (the V0.12 binary
+no longer exists in this build), so that doubling is
+arithmetic, not a measurement — the measured fact is
+the 86 → 4,158 ops/s batching gain.
+
+### Background flush on/off (tmpfs, n=5000 puts, memtable limit 64)
+
+| arm | ops/s | median µs | p95 µs | p99 µs | background flushes |
+|---|---|---|---|---|---|
+| background flush (V0.13) | 59,462 | 4.1 | 8.6 | 158.6 | 78 |
+| sync flush on write path (V0.12 behaviour) | 66,595 | 3.8 | 5.3 | 636.8 | 0 |
+
+The p99 is the point: with the flush on the write path,
+the put that fills the memtable pays the whole flush
+(p99 636.8 µs); in the background it returns at once
+(p99 158.6 µs — **4x lower**). Overall throughput is
+slightly LOWER with the background flush (59,462 vs
+66,595 ops/s) — the writer thread contends with the
+write path on this 1.5-CPU sandbox — so the background
+flush is a latency (p99) win, not a throughput win, and
+is reported as one. Medians are the same (4.1 vs
+3.8 µs).
+
+### Levelled vs tiered (tmpfs, identical workload)
+
+3000 keys, 1500 rewrites, 750 deletes, an L1 plus an L0
+(the workload the two policies actually differ on):
+
+| policy | compact time | SSTables left | dir bytes (before → after) | sampled get median / p95 / p99 µs (500 random) |
+|---|---|---|---|---|
+| levelled | 0.03 s | 1 | 1,206,103 → 531,286 | 1.3 / 51.0 / 64.3 |
+| tiered | 0.01 s | 2 | 1,206,103 → 1,049,348 | 4.2 / 64.5 / 82.3 |
+
+Tiered is ~3x faster at compact time (it rewrites only
+the L0 tables and leaves the L1 alone) but keeps twice
+the disk (1,049,348 vs 531,286 bytes — the L1 plus the
+merged L0) and reads slower (median 4.2 vs 1.3 µs — two
+tables to check instead of one). **Default: levelled.**
+The default is chosen on these numbers: levelled costs
+more compact time up front and pays it back on every
+read and every byte of disk afterwards, and it is the
+only policy that drops tombstones (tiered must keep
+them — an older version may live in the untouched L1).
+Tiered is available (`compact --policy tiered`,
+`ZENO_COMPACTION_POLICY=tiered`) for write-heavy
+workloads that compact often and read rarely; no number
+here says it is better in general.
+
+### Streaming vs materialised compaction (20,000 keys x 1 KiB, ~20 MB logical)
+
+| compact | time | SSTables left | peak RSS growth (VmHWM) |
+|---|---|---|---|
+| streaming (V0.13) | 0.46 s | 1 | 66.3 → 66.3 MiB (**0.0 MiB**) |
+| materialised (V0.12) | 0.76 s | 1 | 66.3 → 138.3 MiB (**+72.0 MiB**) |
+
+The streaming merge holds one block per input table +
+the sparse index + the Bloom filter; the materialised
+merge held the whole merged map (entries + version
+chains) and grew peak RSS by 72 MiB for a 20 MB dataset
+— 3.6x the dataset. Streaming is also faster here
+(0.46 vs 0.76 s: no JSON re-serialisation of carried-over
+records — the raw-payload carry-over — and no giant map
+to build). A second data point, from the test suite
+(debug build, 100,000 keys x 1 KiB, ~100 MB logical):
+streaming compact in 14.4 s with **5 MiB** peak-RSS
+growth. The 841 MB table was still not compacted (see
+above), so the bound is proven at 20 MB (release) and
+100 MB (debug), not at 841 MB.
+
+### Write amplification per policy (isolated)
+
+20,000 keys x 1 KiB, fresh directory per policy, flush +
+compact, dir bytes / logical 20,680,000 bytes:
+
+| policy | dir bytes | write amplification |
+|---|---|---|
+| levelled | 23,484,511 | **1.14x** |
+| tiered | 23,484,511 | **1.14x** |
+
+Identical — and the reason is stated, not hidden: the
+isolated workload has no pre-existing L1, so tiered
+merges everything exactly like levelled. The policies
+differ only when an L1 already exists (see the
+levelled-vs-tiered table above); write amplification on
+that workload was not isolated, so no number is claimed
+for it.
+
+### Recovery and compaction (same V0.13 run)
+
+- **Recovery (reopen): open took 50.9 ms** for 1540
+  SSTables / 98,516 entries / 63,917,468 disk bytes; RSS
+  flat (103.07 MiB before and after — the whole bench
+  process, not just the open); key `big:k00000`
+  verified after reopen. V0.12 measured 25.0 ms for the
+  same counts. Both are single samples; no conclusion is
+  drawn from the difference (open also parses the
+  manifest's level field and clears `*.blocks` leftovers
+  now, but that cost was not isolated).
+- **Compaction: deleted 5,000 keys in 0.6 s, compact took
+  1.7 s** (1 SSTable remains, 69,300 entries); dir
+  160,752,989 bytes after compact. V0.12: 1.9 s. The
+  streaming merge is slightly faster than the
+  materialised one on the same shape (see the table
+  above); V0.11's 0.6 s on the same shape is still
+  faster than both — checksums + block assembly are not
+  free, and that cost is not hidden.
+
+## V0.13: what was NOT measured
+
+- **Cross-client group-commit window batching** — not
+  implemented (see README: one global lock, so a put
+  holding the lock can never wait for another client's
+  put to join its batch). The batching measured above is
+  per-call (`put_batch`, multi-row autocommit, txn
+  commit). `ZENO_GROUP_COMMIT_MS` is real in async mode
+  (the background fsync interval) and parsed/validated/
+  reported in sync mode, but it does not collect across
+  clients in sync mode.
+- **Async-mode data loss on crash** — by design async
+  acks before fsync, so a crash can lose acked writes.
+  No kill -9 mid-window test was run to put a number on
+  it; the mode is documented as unsafe, never the
+  default, and no durability number is claimed for it.
+- **A >RAM dataset** — still not measured (same as V0.12).
+- **Compaction of the 841 MB table** — not run (see above).
+- **PostgreSQL / MongoDB, mmap** — still not installed /
+  not tried (see above).

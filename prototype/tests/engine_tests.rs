@@ -77,6 +77,10 @@ fn memtable_flush_to_sstable_and_read_after_flush() {
     for i in 0..70 {
         e.put(&format!("k{i:03}"), &format!("v{i}")).unwrap();
     }
+    // V0.13: the flush runs in the background, so an explicit
+    // `flush()` settles it before counting SSTables (it waits
+    // for every in-flight background flush to commit).
+    e.flush().unwrap();
     assert!(
         e.sstable_count() >= 1,
         "expected at least one SSTable after 70 puts"
@@ -384,7 +388,7 @@ fn cli_version_exits_zero_and_creates_no_data_dir() {
         );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
-            "zeno 0.12.0",
+            "zeno 0.13.0",
             "{flag} must print exactly the version"
         );
     }

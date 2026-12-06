@@ -461,6 +461,15 @@ const MANIFEST_FILE: &str = "sst-manifest.json";
 #[derive(Debug, Serialize, Deserialize)]
 struct SstManifest {
     live: Vec<u64>,
+    /// V0.13: the id of the levelled-compaction (L1) table, if
+    /// one exists. `None` = no L1 yet (every live table is L0,
+    /// as in all pre-V0.13 manifests). `#[serde(default)]` keeps
+    /// old manifests readable. The L1 table is the bottom
+    /// level: it is the only table a levelled compact merges
+    /// into, and the only place tombstones may be dropped.
+    /// Tiered compaction never touches it.
+    #[serde(default)]
+    l1: Option<u64>,
 }
 
 /// Path of the manifest file inside `dir`.
@@ -474,6 +483,13 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
 /// to "load everything": falling back would resurrect exactly the
 /// deleted data the manifest exists to keep dead.
 pub fn read_manifest(dir: &Path) -> std::io::Result<Option<Vec<u64>>> {
+    Ok(read_manifest_full(dir)?.map(|(live, _l1)| live))
+}
+
+/// Like `read_manifest`, but also returns the L1 table id
+/// (V0.13 compaction levels). `Ok(None)` = no manifest at all;
+/// the second element is `None` when no L1 table exists.
+pub fn read_manifest_full(dir: &Path) -> std::io::Result<Option<(Vec<u64>, Option<u64>)>> {
     let path = manifest_path(dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -486,17 +502,27 @@ pub fn read_manifest(dir: &Path) -> std::io::Result<Option<Vec<u64>>> {
             format!("corrupt SSTable manifest {}: {e}", path.display()),
         )
     })?;
-    Ok(Some(manifest.live))
+    Ok(Some((manifest.live, manifest.l1)))
 }
 
 /// Atomically commit a new live set. Errors propagate: the caller
 /// must NOT delete old files (or clear the WAL) until this has
 /// succeeded — this write IS the commit point.
 pub fn write_manifest(dir: &Path, live: &[u64]) -> std::io::Result<()> {
+    write_manifest_with_level(dir, live, None)
+}
+
+/// Like `write_manifest`, but also records which live table (if
+/// any) is the L1 (bottom-level) table (V0.13). A flush passes
+/// the engine's current L1 through unchanged; a levelled
+/// compact / vacuum passes the new L1 id; a tiered compact
+/// passes the old one.
+pub fn write_manifest_with_level(dir: &Path, live: &[u64], l1: Option<u64>) -> std::io::Result<()> {
     let path = manifest_path(dir);
     let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
     let text = serde_json::to_string(&SstManifest {
         live: live.to_vec(),
+        l1,
     })
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(&tmp_path, &text)?;
@@ -600,6 +626,213 @@ fn parse_block(bytes: &[u8], path: &Path) -> std::io::Result<Vec<(String, Option
     Ok(entries)
 }
 
+/// One entry read from a block, WITH its stored payload bytes
+/// (V0.13 raw-payload carry-over): `payload` is the exact JSON
+/// bytes `{"k":...,"v":...}` as stored on disk, and `crc` is the
+/// CRC32 stored with the record. A streaming compaction can copy
+/// `payload` + `crc` straight into the output block when the
+/// entry is unchanged — no JSON decode of the value, no
+/// re-serialisation — instead of parsing it and building a new
+/// record. The `key` / `value` are still decoded (the merge has
+/// to know the key, and the caller decodes the value's version
+/// chain to decide whether the entry is live at all); what is
+/// skipped is the re-encode, not the decision.
+#[derive(Debug, Clone)]
+pub struct RawEntry {
+    pub key: String,
+    pub value: Option<String>,
+    pub payload: Vec<u8>,
+    pub crc: u32,
+}
+
+/// Like `parse_block`, but each entry also keeps its raw payload
+/// bytes and stored CRC, for the streaming compactor.
+fn parse_block_raw(bytes: &[u8], path: &Path) -> std::io::Result<Vec<RawEntry>> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 8 {
+            return Err(invalid_data(format!(
+                "truncated record header in SSTable block of {}",
+                path.display()
+            )));
+        }
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let want_crc = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let start = pos + 8;
+        let end = start.checked_add(len).ok_or_else(|| {
+            invalid_data(format!(
+                "record length overflow in SSTable block of {}",
+                path.display()
+            ))
+        })?;
+        if end > bytes.len() {
+            return Err(invalid_data(format!(
+                "truncated record payload in SSTable block of {}",
+                path.display()
+            )));
+        }
+        let payload = &bytes[start..end];
+        if crc32(payload) != want_crc {
+            return Err(invalid_data(format!(
+                "record checksum mismatch in SSTable block of {} (key bytes start at block offset {pos})",
+                path.display()
+            )));
+        }
+        let entry: SstEntry = serde_json::from_slice(payload).map_err(|e| {
+            invalid_data(format!(
+                "bad record JSON in SSTable block of {}: {e}",
+                path.display()
+            ))
+        })?;
+        entries.push(RawEntry {
+            key: entry.k,
+            value: entry.v,
+            payload: payload.to_vec(),
+            crc: want_crc,
+        });
+        pos = end;
+    }
+    Ok(entries)
+}
+
+/// One entry handed to the streaming SSTable writer (V0.13).
+/// Either `raw` carries the entry's stored payload bytes (plus
+/// their CRC) to be copied verbatim into the output block, or
+/// `value` is serialised fresh. `raw` wins when present; the
+/// caller is responsible for having decided, from the decoded
+/// value, that this entry is live and unchanged.
+#[derive(Debug, Clone)]
+pub struct StreamEntry {
+    pub key: String,
+    pub raw: Option<(Vec<u8>, u32)>,
+    pub value: Option<String>,
+}
+
+/// A streaming, block-at-a-time iterator over one SSTable's
+/// entries, in sorted key order (V0.13). Unlike `iter_entries`
+/// it never holds more than one block in memory — this is what
+/// lets a streaming compaction merge multi-gigabyte tables
+/// without a multi-gigabyte merged map. Blocks are read straight
+/// from disk (NOT through the shared block cache: compaction
+/// input is read once and thrown away, so caching it would only
+/// evict live data). A corrupt block is an error on the next
+/// `next()` call, never wrong data.
+pub struct EntryStream<'a> {
+    table: &'a SsTable,
+    block_idx: usize,
+    entries: Vec<RawEntry>,
+    pos: usize,
+    /// Legacy V1 tables hold all entries in memory already;
+    /// this flag makes the iterator walk that map instead.
+    legacy_keys: Option<Vec<String>>,
+    legacy_pos: usize,
+}
+
+impl<'a> EntryStream<'a> {
+    fn new(table: &'a SsTable) -> Self {
+        let legacy_keys = table
+            .legacy_entries
+            .as_ref()
+            .map(|entries| entries.keys().cloned().collect::<Vec<String>>());
+        Self {
+            table,
+            block_idx: 0,
+            entries: Vec::new(),
+            pos: 0,
+            legacy_keys,
+            legacy_pos: 0,
+        }
+    }
+
+    /// Load the next block's raw entries into `self.entries`.
+    /// Returns `Ok(false)` when there are no more blocks.
+    fn load_next_block(&mut self) -> std::io::Result<bool> {
+        if self.table.legacy_entries.is_some() {
+            return Ok(false);
+        }
+        if self.block_idx >= self.table.index.len() {
+            return Ok(false);
+        }
+        let entry = &self.table.index[self.block_idx];
+        let file = self.table.file.as_ref().ok_or_else(|| {
+            invalid_data(format!(
+                "V2 SSTable {} has no open file",
+                self.table.path.display()
+            ))
+        })?;
+        let mut bytes = vec![0u8; entry.len as usize];
+        file.read_at(&mut bytes, entry.offset)?;
+        if crc32(&bytes) != entry.crc {
+            return Err(invalid_data(format!(
+                "block checksum mismatch in {} (block {}, first key '{}'): \
+                 the block is corrupt on disk — refusing to return data from it",
+                self.table.path.display(),
+                self.block_idx,
+                entry.first
+            )));
+        }
+        self.entries = parse_block_raw(&bytes, &self.table.path)?;
+        self.pos = 0;
+        self.block_idx += 1;
+        Ok(true)
+    }
+}
+
+impl<'a> Iterator for EntryStream<'a> {
+    type Item = std::io::Result<RawEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Legacy V1 path: entries are already in memory.
+        if let Some(keys) = &self.legacy_keys {
+            if self.legacy_pos >= keys.len() {
+                return None;
+            }
+            let key = keys[self.legacy_pos].clone();
+            self.legacy_pos += 1;
+            let value = self
+                .table
+                .legacy_entries
+                .as_ref()
+                .and_then(|e| e.get(&key).cloned())
+                .flatten();
+            // V1 has no stored payload bytes: re-serialise the
+            // entry (this is the legacy path only — V2/V3 tables
+            // carry their real payloads, see `load_next_block`).
+            let payload = match serde_json::to_vec(&SstEntry {
+                k: key.clone(),
+                v: value.clone(),
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Some(Err(invalid_data(format!(
+                        "cannot serialise legacy SSTable entry '{key}': {e}"
+                    ))));
+                }
+            };
+            let crc = crc32(&payload);
+            return Some(Ok(RawEntry {
+                key,
+                value,
+                payload,
+                crc,
+            }));
+        }
+        loop {
+            if self.pos < self.entries.len() {
+                let entry = self.entries[self.pos].clone();
+                self.pos += 1;
+                return Some(Ok(entry));
+            }
+            match self.load_next_block() {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
 impl SsTable {
     /// Write `entries` (already sorted) to a new SSTable file in
     /// the V2 blocked format, with the default block size and a
@@ -667,6 +900,243 @@ impl SsTable {
                 Err(e)
             }
         }
+    }
+
+    /// Streaming write (V0.13): build a V3 SSTable from an
+    /// iterator of entries, ONE BLOCK at a time, without ever
+    /// holding all entries (or all blocks) in memory. This is
+    /// the writer half of streaming compaction: the caller
+    /// merges its input tables with `EntryStream` and hands
+    /// each merged entry here; memory stays O(one block + the
+    /// sparse index + the Bloom filter), not O(the dataset).
+    /// The sparse index IS still held in memory (one entry per
+    /// block, ~45 bytes each — for a 200,000-block table that
+    /// is ~9 MB, the same index `open` holds anyway), and the
+    /// Bloom filter is sized from `expected_entries` (pass the
+    /// input tables' entry total; an underestimate only raises
+    /// the false-positive rate, it never loses data).
+    ///
+    /// How it stays streaming despite the header coming first:
+    /// blocks are written to a scratch file as they fill, in
+    /// order; only their (first key, length, CRC) triples are
+    /// kept. Once the iterator ends, the header + index are
+    /// computed (same fixed-point loop as `write_inner`) and
+    /// the final file is assembled by streaming the scratch
+    /// blocks straight into it. The scratch file is deleted
+    /// afterwards; a crash leaves a `.tmp` / `.blocks` file
+    /// that `Engine::open` ignores and deletes, exactly like a
+    /// crashed `write_inner`.
+    ///
+    /// Atomicity is the same as `write`: the final file is
+    /// written to `<path>.tmp`, fsynced, renamed onto the final
+    /// name, and the directory is fsynced. `max_txn` is the
+    /// highest transaction id in any input version (the caller
+    /// passes the max of its inputs' headers — the output holds
+    /// a subset of the inputs' versions, so that max is exact).
+    /// It is a shared `Cell` because the merge iterator may
+    /// discover a HIGHER id while it runs (a V1 input table has
+    /// no header max — its ids only surface when its chains are
+    /// decoded); the header reads the cell AFTER the iterator is
+    /// exhausted, so the discovered max is the one recorded.
+    pub fn write_streaming(
+        path: &Path,
+        id: u64,
+        entries: impl Iterator<Item = std::io::Result<StreamEntry>>,
+        options: WriteOptions,
+        expected_entries: usize,
+        max_txn: &std::cell::Cell<u64>,
+    ) -> std::io::Result<Self> {
+        let block_size = options.block_size.clamp(1, MAX_BLOCK_SIZE);
+        let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+        let scratch_path = PathBuf::from(format!("{}.blocks", tmp_path.display()));
+        let result = Self::write_streaming_inner(
+            &tmp_path,
+            &scratch_path,
+            id,
+            entries,
+            block_size,
+            expected_entries,
+            max_txn,
+        );
+        match result {
+            Ok(()) => {
+                let committed = (|| -> std::io::Result<()> {
+                    fs::rename(&tmp_path, path)?;
+                    if let Some(parent) = path.parent() {
+                        sync_dir(parent)?;
+                    }
+                    Ok(())
+                })();
+                let _ = fs::remove_file(&scratch_path);
+                if let Err(e) = committed {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                Self::open_with_cache(
+                    path,
+                    id,
+                    options.cache.unwrap_or_else(|| {
+                        Arc::new(Mutex::new(BlockCache::new(
+                            DEFAULT_BLOCK_CACHE_MB * 1024 * 1024,
+                        )))
+                    }),
+                )
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&scratch_path);
+                Err(e)
+            }
+        }
+    }
+
+    fn write_streaming_inner(
+        tmp_path: &Path,
+        scratch_path: &Path,
+        id: u64,
+        entries: impl Iterator<Item = std::io::Result<StreamEntry>>,
+        block_size: usize,
+        expected_entries: usize,
+        max_txn: &std::cell::Cell<u64>,
+    ) -> std::io::Result<()> {
+        let _ = id; // the id lives in the caller's path, not the file
+        let mut filter = BloomFilter::with_capacity(expected_entries);
+        // (first key, length, CRC) per block, in order — the
+        // only per-block state kept in memory.
+        let mut blocks_meta: Vec<(String, u64, u32)> = Vec::new();
+        let mut blocks_len: u64 = 0;
+        let mut entry_count: usize = 0;
+        let mut current: Vec<u8> = Vec::new();
+        let mut current_first: Option<String> = None;
+        {
+            let scratch = File::create(scratch_path)?;
+            let mut w = BufWriter::new(scratch);
+            for item in entries {
+                let entry = item?;
+                filter.add(&entry.key);
+                entry_count += 1;
+                // Raw carry-over (V0.13): copy the stored record
+                // bytes verbatim — length, stored CRC, payload —
+                // instead of building a fresh record from the
+                // decoded value. Fresh entries serialise as usual.
+                let record: Vec<u8> = match entry.raw {
+                    Some((payload, crc)) => {
+                        let mut r = Vec::with_capacity(payload.len() + 8);
+                        r.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                        r.extend_from_slice(&crc.to_le_bytes());
+                        r.extend_from_slice(&payload);
+                        r
+                    }
+                    None => {
+                        let payload = serde_json::to_vec(&SstEntry {
+                            k: entry.key.clone(),
+                            v: entry.value.clone(),
+                        })
+                        .map_err(|e| {
+                            invalid_data(format!(
+                                "cannot serialise SSTable entry '{}': {e}",
+                                entry.key
+                            ))
+                        })?;
+                        let mut r = Vec::with_capacity(payload.len() + 8);
+                        r.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                        r.extend_from_slice(&crc32(&payload).to_le_bytes());
+                        r.extend_from_slice(&payload);
+                        r
+                    }
+                };
+                if !current.is_empty() && current.len() + record.len() > block_size {
+                    blocks_meta.push((
+                        current_first
+                            .take()
+                            .expect("non-empty block has a first key"),
+                        current.len() as u64,
+                        crc32(&current),
+                    ));
+                    blocks_len += current.len() as u64;
+                    w.write_all(&current)?;
+                    current.clear();
+                }
+                if current_first.is_none() {
+                    current_first = Some(entry.key.clone());
+                }
+                current.extend_from_slice(&record);
+            }
+            // Last block — and an empty table still gets one
+            // (empty) block, exactly like `build_blocks`.
+            blocks_meta.push((
+                current_first.unwrap_or_default(),
+                current.len() as u64,
+                crc32(&current),
+            ));
+            blocks_len += current.len() as u64;
+            w.write_all(&current)?;
+            w.flush()?;
+            w.get_ref().sync_all()?;
+        }
+        let magic_len = (MAGIC.len() + 1) as u64;
+        let mut header_len: u64 = 128;
+        let (header, index) = loop {
+            let mut index_entries: Vec<BlockIndexEntry> = Vec::with_capacity(blocks_meta.len());
+            let mut offset = magic_len + header_len;
+            for (first, len, crc) in &blocks_meta {
+                index_entries.push(BlockIndexEntry {
+                    first: first.clone(),
+                    offset,
+                    len: *len,
+                    crc: *crc,
+                });
+                offset += len;
+            }
+            let index_text = serde_json::to_string(&index_entries)
+                .map_err(|e| invalid_data(format!("cannot serialise SSTable index: {e}")))?;
+            let index_offset = magic_len + header_len + blocks_len;
+            let index_crc = format!("{:08x}", crc32(index_text.as_bytes()));
+            let header_zero = HeaderV2 {
+                version: FORMAT_VERSION,
+                block_size,
+                blocks: blocks_meta.len(),
+                entries: entry_count,
+                bloom: filter.to_hex(),
+                index_offset,
+                index_len: index_text.len() as u64,
+                max_txn: Some(max_txn.get()),
+                header_crc: Some("00000000".to_string()),
+                index_crc: Some(index_crc.clone()),
+            };
+            let header_zero_text = serde_json::to_string(&header_zero)
+                .map_err(|e| invalid_data(format!("cannot serialise SSTable header: {e}")))?;
+            let header_crc = format!("{:08x}", crc32(header_zero_text.as_bytes()));
+            let header_candidate = HeaderV2 {
+                version: FORMAT_VERSION,
+                block_size,
+                blocks: blocks_meta.len(),
+                entries: entry_count,
+                bloom: filter.to_hex(),
+                index_offset,
+                index_len: index_text.len() as u64,
+                max_txn: Some(max_txn.get()),
+                header_crc: Some(header_crc),
+                index_crc: Some(index_crc),
+            };
+            let header_text = serde_json::to_string(&header_candidate)
+                .map_err(|e| invalid_data(format!("cannot serialise SSTable header: {e}")))?;
+            let new_len = (header_text.len() + 1) as u64;
+            if new_len == header_len {
+                break (header_text, index_text);
+            }
+            header_len = new_len;
+        };
+        let file = File::create(tmp_path)?;
+        let mut w = BufWriter::new(file);
+        writeln!(w, "{MAGIC}")?;
+        writeln!(w, "{header}")?;
+        let mut scratch = File::open(scratch_path)?;
+        std::io::copy(&mut scratch, &mut w)?;
+        writeln!(w, "{index}")?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        Ok(())
     }
 
     /// Build the whole V2 file image in memory and write it out.
@@ -1277,6 +1747,14 @@ impl SsTable {
             }
         }
         Ok(out)
+    }
+
+    /// A streaming, block-at-a-time iterator over this table's
+    /// entries, in sorted key order (V0.13 — see `EntryStream`).
+    /// The streaming compactor merges these, one block at a
+    /// time, instead of loading every table's entries.
+    pub fn stream_entries(&self) -> EntryStream<'_> {
+        EntryStream::new(self)
     }
 
     /// Every entry in the table, in sorted key order. Loads one
